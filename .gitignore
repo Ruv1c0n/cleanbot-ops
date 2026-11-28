@@ -37,6 +37,9 @@ google-services.json
 .env
 agent/workspace/*
 !agent/workspace/docs
+# заметки инструмента add_note (лаб. 5): пишет только пользователь,
+# в git не входят
+agent/workspace/notes/
 agent/sessions/*
 !agent/sessions/.gitkeep
 # провайдеры моделей по API-ключу (webui): файл содержит ключи
