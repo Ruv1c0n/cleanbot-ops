@@ -12,18 +12,47 @@ logging, который SDK направляет в stderr.
 """
 from __future__ import annotations
 
+import sys
+from pathlib import Path
+
 from mcp.server import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
+
+# На Windows stderr подпроцесса по умолчанию пишется в кодировке локали
+# (cp1251), а кадры протокола SDK всегда пишет UTF-8. Клиенты собирают оба
+# потока в один журнал — выравниваем stderr на UTF-8, чтобы логи читались.
+if sys.stderr.encoding and sys.stderr.encoding.lower() not in ("utf-8", "utf8"):
+    sys.stderr.reconfigure(encoding="utf-8")
 
 # keyword-версия поиска из лаб. 3-4 живёт в context.py и уже делает всё
 # нужное: клампинг limit 1-5, ранжирование со словоформами, рамку-конверт
 # и вырезание строк-псевдоинструкций (sanitize_fragment). Сервер лишь
 # оборачивает её в MCP-инструмент — логика не дублируется.
-from context import search_docs as _keyword_search
+from context import docs_dir, search_docs as _keyword_search
 
 # Сервер можно импортировать и без запуска: соединение открывается только в
 # mcp.run(). Никакой сети при импорте нет — context.py чистый.
 mcp = MCPServer("docs", version="0.1.0")
+
+# Заметки инструмента add_note: единственная папка, куда он может писать.
+NOTES_DIR = Path(__file__).parent / "workspace" / "notes"
+
+
+def safe_path(base: Path, name: str) -> Path:
+    """Разрешает name внутри папки base и запрещает выход за её пределы.
+
+    (base / name).resolve() разворачивает '..' в реальный путь; проверка
+    is_relative_to отсекает не только '../..' в имени, но и абсолютные пути
+    (base / 'C:\\...' даст путь вне base). Нарушение — ToolError: модель
+    получит результат с isError: true и понятным текстом.
+    """
+    resolved = (base / name).resolve()
+    if not resolved.is_relative_to(base.resolve()):
+        raise ToolError(
+            f"путь {name!r} выходит за пределы папки {base.name}/ — доступ запрещён"
+        )
+    return resolved
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
@@ -42,6 +71,50 @@ def search_docs(query: str, limit: int = 3) -> str:
         # ошибки запроса возвращаются модели текстом ОШИБКА: ... — как в
         # лаб. 2-4: модель видит причину и может переформулировать запрос
         return f"ОШИБКА: {e}"
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+def read_doc(name: str) -> str:
+    """Читает один файл документации целиком, например protocol-rest.md.
+
+    name — просто имя файла внутри docs/ (без путей). Возвращает текст файла,
+    обрезанный до 4000 символов. Для поиска по словам внутри документов
+    используй search_docs; для списка всех файлов — ресурс docs://index.
+    """
+    path = safe_path(docs_dir(), name)
+    if not path.is_file():
+        raise ToolError(
+            f"файл {name!r} не найден в docs/; список файлов — ресурс docs://index"
+        )
+    return path.read_text(encoding="utf-8")[:4000]
+
+
+@mcp.tool(annotations=ToolAnnotations(destructive_hint=False))
+def add_note(title: str, text: str) -> str:
+    """Сохраняет заметку пользователя в workspace/notes/<title>.md.
+
+    title — имя файла заметки без расширения и без разделителей пути;
+    text — содержимое в markdown. Пишет ТОЛЬКО в папку notes/ (не в docs/ и
+    не в код). Перезаписать существующую заметку нельзя: при совпадении
+    имени вернёт ошибку — предложи пользователю другое имя.
+    """
+    if not title.strip():
+        raise ToolError("title не может быть пустым")
+    # разделители пути запрещены в самом имени: заметка — один файл в notes/,
+    # а не дерево папок (safe_path ниже — второй рубеж на случай '../')
+    if "/" in title or "\\" in title or title in (".", ".."):
+        raise ToolError(
+            f"title {title!r} должен быть именем файла без разделителей пути"
+        )
+    NOTES_DIR.mkdir(exist_ok=True)
+    path = safe_path(NOTES_DIR, title)
+    note = path.with_suffix(".md")
+    if note.exists():
+        raise ToolError(
+            f"заметка {note.name!r} уже существует; выбери другое имя"
+        )
+    note.write_text(text, encoding="utf-8")
+    return f"Заметка сохранена: workspace/notes/{note.name} ({len(text)} символов)"
 
 
 if __name__ == "__main__":
