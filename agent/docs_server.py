@@ -33,7 +33,11 @@ from context import docs_dir, search_docs as _keyword_search
 
 # Сервер можно импортировать и без запуска: соединение открывается только в
 # mcp.run(). Никакой сети при импорте нет — context.py чистый.
-mcp = MCPServer("docs", version="0.1.0")
+# dependencies нужно для `mcp dev`: он запускает сервер через
+# `uv run --with mcp==<версия>`, где голый mcp тянет CLI без typer —
+# `mcp run` падает до запуска нашего кода. Явная зависимость добавляет
+# второй --with, и окружение uv становится рабочим.
+mcp = MCPServer("docs", version="0.1.0", dependencies=["mcp[cli]>=2,<3"])
 
 # Заметки инструмента add_note: единственная папка, куда он может писать.
 NOTES_DIR = Path(__file__).parent / "workspace" / "notes"
