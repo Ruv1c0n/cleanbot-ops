@@ -1,0 +1,11 @@
+[модель: gpt-oss:latest @ http://127.0.0.1:11434/v1]
+[MCP] tools/list: 3 инструментов: search_docs, read_doc, add_note
+[шаг 0: model=gpt-oss:latest оценка=659 in=654 out=47 finish=tool_calls]
+[MCP] tools/call read_doc isError=False
+🔧 read_doc({"name":"faq.md"}) -> # FAQ cleanbot-ops
+
+**Какой приоритет у задач по умолчанию?**
+Если пользователь не указал приоритет задачи, используется `mid` — средний.
+Значения приоритета: `low`, `mid`, `high`. Срочные задачи поме
+[шаг 1: model=gpt-oss:latest оценка=975 in=986 out=195 finish=stop]
+🤖 Нет. [faq.md]
