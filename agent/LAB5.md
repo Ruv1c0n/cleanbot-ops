@@ -186,13 +186,46 @@ opencode mcp add docs -- <python> <...>/agent/docs_server.py
 
 Личные абсолютные пути в git не коммитятся — в README описана команда
 подключения и шаблон JSON. Права на инструменты настраиваются секцией
-`permissions` (документация OpenCode): доступ к пишущему инструменту —
-действие `docs_add_note`.
+`permissions` (V2-формат): упорядоченные правила
+`{ "action", "resource", "effect": "allow" | "deny" | "ask" }`, последнее
+совпавшее правило побеждает; для MCP-тулов действие — `<server>_<tool>`
+(наш пишущий инструмент — `docs_add_note`).
 
-**Живая проверка в OpenCode** (запрос по docs → вызов search_docs → ответ;
-спросил ли OpenCode разрешение перед add_note) выполняется пользователем в
-его сессии OpenCode: сервер уже зарегистрирован в конфиге. Чек-лист проверки —
-в README.
+**Живая проверка в OpenCode (выполнена, `opencode run --standalone`):**
+
+1. `opencode mcp list` → `✓ docs  connected`.
+2. Вопрос по docs (модель seaglass-alpha-free, авторизация OpenCode Console):
+
+```
+⚙ docs_search_docs {"query":"план уборки","limit":5}
+⚙ docs_read_doc   {"name":"protocol-rest.md"}
+Эндпоинт: **`GET /robots/{id}/plan`** — возвращает текущий план уборки ...
+Источник: [protocol-rest.md]; также упоминается в [plan.md].
+```
+
+Наши MCP-инструменты вызывались по имени `docs_<server>_<tool>`-схеме
+(`docs_search_docs`, `docs_read_doc`); нейминг и префикс сервера OpenCode
+добавляет сам.
+
+3. **Спросил ли OpenCode разрешение перед add_note? Нет.** По документации
+   permissions базовая политика OpenCode — `allow` на всё, кроме чтения
+   `.env`:
+
+```jsonc
+[ { "action": "*", "resource": "*", "effect": "allow" },
+  { "action": "read", "resource": "*.env", "effect": "ask" }, ... ]
+```
+
+   Прогон «создай заметку» создал `workspace/notes/opencode-test.md` без
+   единого вопроса. Настройка проверена живьём временным проектным конфигом:
+
+```jsonc
+{ "permissions": [ { "action": "docs_add_note", "resource": "*", "effect": "deny" } ] }
+```
+
+   при этом правиле модель сказала «инструмента add_note в доступном наборе
+   нет» и заметка не создалась. Для подтверждения человеком — `effect: "ask"`
+   (в TUI-сессии; `/mcps` и ask-диалог проверяются в интерактивном OpenCode).
 
 ---
 
@@ -229,6 +262,12 @@ tool_calls, второй — текст со ссылкой [файл]):
 Три вопроса по docs с источниками: `log_mcp_q1.txt`, `log_mcp_q2.txt`,
 `log_mcp_q3.txt` (RESET → commands.md; ILLEGAL_STATE → commands.md; эндпоинт
 плана → protocol-rest.md).
+
+Буквальный вопрос методички «Как стереть профиль?» — `log_mcp_profile.txt`:
+в корпусе ответа нет, модель сделала **четыре** переформулировки поиска
+(`профиль`, `профиль удалить`, `стирание`, `удалить профиль` — все «ничего
+не найдено») и честно ответила, что инструкции в документации нет, — выдумки
+нет, поведение ровно то, на которое настроен промпт.
 
 **Подтверждение записи.** Отказ (`log_mcp_reject.txt`): модель вызвала
 add_note, клиент спросил «Разрешить? [y/N]», отказ вернулся модели строкой
@@ -441,15 +480,27 @@ in-process соединение (без stdio): список тулов, кон�
 агента: **pytest 136/136** (`test_agent.py` + `test_rag.py` + `test_webui.py`
 + `test_docs_server.py`), CI гоняет `test_agent.py` + `test_docs_server.py`.
 
-### 8.3 Второй host — не выполнялось живьём
+### 8.3 Второй host: подключён к VS Code
 
-Подключение к Cursor/VS Code/Claude Desktop оставлено вне работы: те же
-`command`/`args` кладутся в их `mcp.json` (VS Code: `.vscode/mcp.json` с
-`"servers": {"docs": {"command": ..., "args": [...]}}`; Claude Desktop:
-`claude_desktop_config.json`) — механика та же, что у OpenCode, отличия только
-в формате конфига и в том, что VS Code/Cursor имеют собственные встроенные
-тулы рядом с MCP. Не запускалось, чтобы не трогать настроенные клиентские
-окружения пользователя.
+Тот же сервер подключён ко второму host-у из списка ТЗ (те же `command` и
+`args`): **VS Code** — `code --add-mcp
+'{"name":"docs","command":...,"args":[...]}'` добавляет сервер в
+пользовательский `%APPDATA%/Code/User/mcp.json` (секция `servers`, как у
+встроенных github/playwright-серверов). Handshake с сервером VS Code
+выполняет при первом вызове тула в чате agent mode — перед вызовом показывается
+approve-диалог; сервер при этом стартует тем же stdio-подпроцессом.
+
+**Отличия host-ов, собранные по факту подключения:**
+
+| | OpenCode | VS Code |
+| --- | --- | --- |
+| Конфиг | `~/.config/opencode/opencode.json`, `mcp.servers` | `%APPDATA%/Code/User/mcp.json`, `servers` |
+| Имена тулов | `docs_search_docs` | `docs_search_docs` (в chat — как MCP-сервер) |
+| Права по умолчанию | allow всё (кроме чтения `.env`), rules V2 `{action,resource,effect}` | approve-диалог в UI перед вызовом |
+| Ещё | `codemode` (JS-раннер) поверх тулов | встроенные тулы соседствуют с MCP |
+
+Сервер ни разу не менялся — OpenCode и VS Code работают с одним и тем же
+stdio-процессом.
 
 ---
 
