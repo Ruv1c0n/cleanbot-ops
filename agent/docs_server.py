@@ -16,7 +16,7 @@ import sys
 from pathlib import Path
 
 from mcp.server import MCPServer
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ResourceError, ResourceNotFoundError, ToolError
 from mcp.types import ToolAnnotations
 
 # На Windows stderr подпроцесса по умолчанию пишется в кодировке локали
@@ -115,6 +115,51 @@ def add_note(title: str, text: str) -> str:
         )
     note.write_text(text, encoding="utf-8")
     return f"Заметка сохранена: workspace/notes/{note.name} ({len(text)} символов)"
+
+
+# ---------- шаг 3: ресурсы и шаблон промпта ----------
+# Ресурс — это ДАННЫЕ, которые клиент читает сам (по своей инициативе, как
+# файл в файловой системе); инструмент — ДЕЙСТВИЕ, которое модель решает
+# вызвать по ходу диалога. Поэтому «что лежит в docs/» — ресурс, а поиск
+# по документам — инструмент.
+
+@mcp.resource("docs://index", mime_type="text/markdown")
+def docs_index() -> str:
+    """Список файлов документации с первым заголовком каждого.
+
+    Читай первым, чтобы знать, какие файлы есть, перед search_docs/read_doc.
+    """
+    lines = ["# Документация cleanbot-ops", ""]
+    for path in sorted(docs_dir().glob("*.md")):
+        title = ""
+        for line in path.read_text(encoding="utf-8").splitlines():
+            if line.startswith("#"):
+                title = line.lstrip("#").strip()
+                break
+        lines.append(f"- {path.name} — {title}")
+    return "\n".join(lines)
+
+
+@mcp.resource("docs://files/{name}", mime_type="text/markdown")
+def doc_file(name: str) -> str:
+    """Содержимое одного файла документации по имени (docs://files/faq.md)."""
+    path = safe_path(docs_dir(), name)
+    if not path.is_file():
+        raise ResourceNotFoundError(f"файл {name!r} не найден в docs/; см. docs://index")
+    return path.read_text(encoding="utf-8")
+
+
+@mcp.prompt()
+def answer_with_sources(question: str) -> str:
+    """Ответ на вопрос строго по документации проекта, с указанием файлов."""
+    return (
+        f"Ответь на вопрос: {question}\n\n"
+        "Сначала вызови инструмент search_docs (если ничего не нашлось — "
+        "переформулируй запрос и попробуй ещё раз, можно по кодам ошибок и "
+        "именам команд). Отвечай строго по найденным фрагментам, не по "
+        "догадкам, и указывай источник в формате [файл]. Если ответа в "
+        "найденном нет — так и скажи, что в документации ответа нет."
+    )
 
 
 if __name__ == "__main__":
