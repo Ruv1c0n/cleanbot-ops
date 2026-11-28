@@ -1,0 +1,43 @@
+[11/28/26 19:27:57] INFO     Tool 'read_doc' failed: "Error       server.py:453
+                             executing tool read_doc: файл                     
+                             'docs://index' не найден в docs/;                 
+                             список файлов — ресурс docs://index"              
+[модель: gpt-oss:latest @ http://127.0.0.1:11434/v1]
+[MCP] tools/list: 3 инструментов: search_docs, read_doc, add_note
+[шаг 0: model=gpt-oss:latest оценка=652 in=646 out=81 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"query":"симулятор порт по умолчанию","limit":5}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>
+1. commands.md (score=1.4): Симулятор отвечает `CommandResponse`: `accepted` (bool), `requestId`
+(эхо из запроса) и `reason` (текст причины отказа, только при
+`a
+[шаг 1: model=gpt-oss:latest оценка=992 in=1021 out=38 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"порт симулятор"}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>
+1. commands.md (score=1.4): Симулятор отвечает `CommandResponse`: `accepted` (bool), `requestId`
+(эхо из запроса) и `reason` (текст причины отказа, только при
+`a
+[шаг 2: model=gpt-oss:latest оценка=1274 in=1326 out=63 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"порт по умолчанию"}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>
+1. faq.md (score=1.4): **Какой приоритет у задач по умолчанию?**
+Если пользователь не указал приоритет задачи, используется `mid` — средний.
+Значения приоритета:
+[шаг 3: model=gpt-oss:latest оценка=1410 in=1458 out=39 finish=tool_calls]
+[MCP] tools/call read_doc isError=True
+🔧 read_doc({"name":"docs://index"}) -> Error executing tool read_doc: файл 'docs://index' не найден в docs/; список файлов — ресурс docs://index
+[шаг 4: model=gpt-oss:latest оценка=1497 in=1514 out=72 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"default port simulator"}) -> По запросу 'default port simulator' ничего не найдено.
+[шаг 5: model=gpt-oss:latest оценка=1578 in=1562 out=58 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"simulator port"}) -> По запросу 'simulator port' ничего не найдено.
+[шаг 6: model=gpt-oss:latest оценка=1655 in=1610 out=107 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"8000 симулятор"}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>
+1. commands.md (score=1.4): Симулятор отвечает `CommandResponse`: `accepted` (bool), `requestId`
+(эхо из запроса) и `reason` (текст причины отказа, только при
+`a
+[шаг 7: model=gpt-oss:latest оценка=1936 in=1916 out=85 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"port"}) -> По запросу 'port' ничего не найдено.
+🤖 Достигнут лимит шагов, задача не завершена.

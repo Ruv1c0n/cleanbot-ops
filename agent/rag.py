@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import sys
 import time
 from pathlib import Path
 
@@ -59,9 +60,11 @@ def _embed_client() -> OpenAI:
     if not _remote_warned and "localhost" not in EMBED_BASE_URL \
             and "127.0.0.1" not in EMBED_BASE_URL:
         _remote_warned = True
+        # stderr, а не stdout: диагностический вывод rag.py попадает и в
+        # stdio-транспорт MCP-сервера (лаб. 5), где stdout — канал JSON-RPC
         print(f"⚠ EMBED_BASE_URL не локальный ({EMBED_BASE_URL}): содержимое "
               f"docs/ и поисковые запросы уходят на внешний сервис "
-              f"под вашим EMBED_API_KEY")
+              f"под вашим EMBED_API_KEY", file=sys.stderr)
     return OpenAI(base_url=EMBED_BASE_URL, api_key=EMBED_API_KEY,
                   max_retries=0, timeout=120)
 
@@ -163,13 +166,15 @@ def load_or_build_index(size: int = CHUNK_SIZE,
         try:
             data = json.loads(INDEX_FILE.read_text(encoding="utf-8"))
         except Exception as e:
-            print(f"INDEX: файл индекса повреждён ({e}); пересчитываю")
+            print(f"INDEX: файл индекса повреждён ({e}); пересчитываю",
+                  file=sys.stderr)
         if isinstance(data, dict) and data.get("hash") == expected:
             print(f"INDEX: cache hit ({len(data['chunks'])} chunks, "
-                  f"model={data['model']})")
+                  f"model={data['model']})", file=sys.stderr)
             return data
         elif data is not None:
-            print("INDEX: содержимое индекса устарело, пересчитываю")
+            print("INDEX: содержимое индекса устарело, пересчитываю",
+                  file=sys.stderr)
     started = time.time()
     chunks = _all_chunks(size, overlap)
     if chunks:
@@ -182,7 +187,8 @@ def load_or_build_index(size: int = CHUNK_SIZE,
     INDEX_FILE.write_text(json.dumps(data, ensure_ascii=False),
                           encoding="utf-8")
     print(f"INDEX: rebuilt, {len(chunks)} chunks "
-          f"(model={EMBED_MODEL}) за {time.time() - started:.1f}s")
+          f"(model={EMBED_MODEL}) за {time.time() - started:.1f}s",
+          file=sys.stderr)
     return data
 
 

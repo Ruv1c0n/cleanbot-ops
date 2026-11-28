@@ -1,0 +1,16 @@
+[модель: gpt-oss:latest @ http://127.0.0.1:11434/v1]
+[MCP] tools/list: 4 инструментов: search_docs, read_doc, add_note, search_docs_semantic
+[шаг 0: model=gpt-oss:latest оценка=769 in=723 out=79 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":3,"query":"профиль"}) -> По запросу 'профиль' ничего не найдено.
+[шаг 1: model=gpt-oss:latest оценка=843 in=771 out=79 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"профиль удалить"}) -> По запросу 'профиль удалить' ничего не найдено.
+[шаг 2: model=gpt-oss:latest оценка=920 in=821 out=24 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"стирание"}) -> По запросу 'стирание' ничего не найдено.
+[шаг 3: model=gpt-oss:latest оценка=994 in=869 out=56 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"удалить профиль"}) -> По запросу 'удалить профиль' ничего не найдено.
+[шаг 4: model=gpt-oss:latest оценка=1071 in=919 out=72 finish=stop]
+🤖 Никаких упоминаний про удаление/стирание профиля в документации.Из документации проекта не найдено конкретных инструкций по удалению профиля. Возможно, такую операцию нужно выполнять через интерфейс пользователя или через API, но подробностей в доступных файлах нет.

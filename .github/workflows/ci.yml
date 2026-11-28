@@ -38,4 +38,4 @@ jobs:
         run: pip install -r agent/requirements.txt
       - name: Tests
         working-directory: agent
-        run: python -m pytest test_agent.py -q
+        run: python -m pytest test_agent.py test_docs_server.py -q

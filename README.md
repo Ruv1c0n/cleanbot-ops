@@ -215,6 +215,85 @@ PYTHONIOENCODING=utf-8 .venv/Scripts/python agent.py --session mysession
 
 Выход из агента — `exit`. Тесты контекстной логики: `cd agent && .venv/Scripts/python -m pytest test_agent.py`.
 
+## 🔌 Лабораторная 5: MCP-сервер инструментов
+
+Инструменты документации вынесены в отдельный **MCP-сервер** `agent/docs_server.py`
+(официальный SDK `mcp` 2.x, транспорт stdio). Один и тот же сервер подключается к двум
+клиентам: стороннему агенту OpenCode и собственному агенту из лаб. 2–4 (`agent/agent_mcp.py`).
+
+**Что на сервере:**
+
+| Тип | Имя | Что делает |
+| --- | --- | ---------- |
+| Инструмент (чтение) | `search_docs(query, limit=3)` | keyword-поиск по `workspace/docs/` (логика лаб. 3–4, рамка-конверт и санитайзер на месте) |
+| Инструмент (чтение) | `read_doc(name)` | текст одного файла документации (до 4000 символов) |
+| Инструмент (запись) | `add_note(title, text)` | заметка в `workspace/notes/`, за пределы папки не пишет |
+| Ресурс | `docs://index` | список файлов docs с первым заголовком каждого |
+| Шаблон ресурса | `docs://files/{name}` | содержимое одного файла |
+| Промпт | `answer_with_sources(question)` | шаблон «сначала search_docs, ответ строго по найденному с [файл]» |
+
+Выход инструмента за пределы своей папки (пути вида `../../…`) отклоняется с `isError: true`.
+
+**Проверка сервера без модели** (MCP Inspector):
+
+```bash
+npx @modelcontextprotocol/inspector --cli <python> agent/docs_server.py --method tools/list
+npx @modelcontextprotocol/inspector --cli <python> agent/docs_server.py --method tools/call --tool-name search_docs --tool-arg query=ILLEGAL_STATE
+```
+
+Веб-интерфейс: `mcp dev agent/docs_server.py` (нужен [uv](https://docs.astral.sh/uv/)).
+
+**Подключение к OpenCode** (локальный stdio-сервер, пути — абсолютные: OpenCode запускает
+сервер из своей рабочей папки, поэтому личные пути в git не коммитятся):
+
+```bash
+opencode mcp add docs -- <абсолютный путь к python> <абсолютный путь к agent/docs_server.py>
+# например: opencode mcp add docs -- C:/Python314/python.exe D:/source/uni/clean-bot-ops/cleanbot-ops/agent/docs_server.py
+```
+
+Команда пишет сервер в `~/.config/opencode/opencode.json` (или в проектный `opencode.json`,
+если опустить `--global`). В конфиге стоит явно выключить Code Mode, чтобы модель видела
+инструменты напрямую, а не через JS-раннер:
+
+```jsonc
+{
+  "mcp": {
+    "servers": {
+      "docs": {
+        "type": "local",
+        "command": ["<python>", "<...>/agent/docs_server.py"],
+        "codemode": false
+      }
+    }
+  }
+}
+```
+
+После этого: `opencode mcp list` — статус connected; внутри OpenCode — `/mcps`. Права на
+вызовы инструментов настраиваются в секции `permissions` (V2-формат, последнее совпавшее
+правило побеждает — см. [документацию
+OpenCode](https://opencode.ai/docs/permissions/)); по умолчанию там разрешено всё, поэтому
+для пишущего инструмента стоит явно запросить подтверждение:
+
+```jsonc
+{
+  "permissions": [
+    { "action": "docs_add_note", "resource": "*", "effect": "ask" }
+  ]
+}
+```
+
+**Свой агент как MCP-клиент** — тот же цикл из лаб. 2–4 (сессии, бюджет контекста, лимит
+шагов), но список инструментов берётся с MCP-сервера через `tools/list`, а вызовы идут через
+`tools/call`:
+
+```bash
+cd agent
+PYTHONIOENCODING=utf-8 python agent_mcp.py --session mcp1
+```
+
+Отчёт по лабораторной: [agent/LAB5.md](agent/LAB5.md).
+
 ## 🗺 Roadmap
 
 ### 1 Этап

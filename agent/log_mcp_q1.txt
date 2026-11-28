@@ -1,0 +1,23 @@
+[модель: gpt-oss:latest @ http://127.0.0.1:11434/v1]
+[MCP] tools/list: 3 инструментов: search_docs, read_doc, add_note
+[шаг 0: model=gpt-oss:latest оценка=617 in=609 out=82 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"RESET"}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>
+1. commands.md (score=2.8): `RESET` работает только из состояния `ERROR`: он возвращает робота в
+`IDLE`. Из других состояний `RESET` отклоняется.
+
+2. protocol-re
+[шаг 1: model=gpt-oss:latest оценка=1049 in=1118 out=183 finish=stop]
+🤖 Чтобы вернуть робота из состояния `ERROR` в `IDLE`, отправьте команду **RESET**.  
+Это можно сделать, например, через REST‑API:
+
+```
+POST /robots/{id}/commands
+{
+  "command": "RESET"
+}
+```
+
+Команда `RESET` принимается только в состоянии `ERROR`; в остальных состояниях она отклоняется.  
+
+Источник: [commands.md], [protocol‑rest.md].

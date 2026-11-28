@@ -84,9 +84,9 @@ def rag_env(tmp_path, monkeypatch):
 
 def test_index_rebuilt_then_cache_hit(rag_env, capsys):
     first = load_or_build_index(size=800, overlap=150)
-    assert "INDEX: rebuilt" in capsys.readouterr().out
+    assert "INDEX: rebuilt" in capsys.readouterr().err
     second = load_or_build_index(size=800, overlap=150)
-    assert "INDEX: cache hit" in capsys.readouterr().out
+    assert "INDEX: cache hit" in capsys.readouterr().err
     assert second["chunks"] == first["chunks"]          # без вызовов модели
 
 
@@ -95,7 +95,7 @@ def test_index_rebuilds_on_model_change(rag_env, capsys, monkeypatch):
     capsys.readouterr()
     monkeypatch.setattr(rag, "EMBED_MODEL", "other-model")   # имя модели в хэше
     load_or_build_index(size=800, overlap=150)
-    assert "INDEX: rebuilt" in capsys.readouterr().out
+    assert "INDEX: rebuilt" in capsys.readouterr().err
 
 
 def test_index_rebuilds_on_schema_version_change(rag_env, capsys, monkeypatch):
@@ -105,14 +105,14 @@ def test_index_rebuilds_on_schema_version_change(rag_env, capsys, monkeypatch):
     capsys.readouterr()
     monkeypatch.setattr(rag, "SCHEMA_VERSION", rag.SCHEMA_VERSION + 1)
     load_or_build_index(size=800, overlap=150)
-    assert "INDEX: rebuilt" in capsys.readouterr().out
+    assert "INDEX: rebuilt" in capsys.readouterr().err
 
 
 def test_index_rebuilds_on_corrupt_file(rag_env, capsys):
     rag.INDEX_DIR.mkdir()
     rag.INDEX_FILE.write_text("не json", encoding="utf-8")
     load_or_build_index(size=800, overlap=150)
-    assert "INDEX: rebuilt" in capsys.readouterr().out
+    assert "INDEX: rebuilt" in capsys.readouterr().err
 
 
 def test_index_rebuilds_on_wrong_type_json(rag_env, capsys):
@@ -121,7 +121,7 @@ def test_index_rebuilds_on_wrong_type_json(rag_env, capsys):
     rag.INDEX_DIR.mkdir()
     rag.INDEX_FILE.write_text("[]", encoding="utf-8")
     load_or_build_index(size=800, overlap=150)
-    assert "INDEX: rebuilt" in capsys.readouterr().out
+    assert "INDEX: rebuilt" in capsys.readouterr().err
 
 
 def test_index_rebuilds_on_bad_utf8(rag_env, capsys):
@@ -129,7 +129,7 @@ def test_index_rebuilds_on_bad_utf8(rag_env, capsys):
     rag.INDEX_DIR.mkdir()
     rag.INDEX_FILE.write_bytes(b"\xff\xfe\x00")
     load_or_build_index(size=800, overlap=150)
-    assert "INDEX: rebuilt" in capsys.readouterr().out
+    assert "INDEX: rebuilt" in capsys.readouterr().err
 
 
 # ---------- vector_search / hybrid_search: клампинг и пути ошибок ----------
