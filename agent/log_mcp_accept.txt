@@ -1,0 +1,7 @@
+[модель: gpt-oss:latest @ http://127.0.0.1:11434/v1]
+[MCP] tools/list: 3 инструментов: search_docs, read_doc, add_note
+[шаг 0: model=gpt-oss:latest оценка=624 in=618 out=48 finish=tool_calls]
+⚠ Агент хочет создать заметку workspace/notes/mcp-test.md. Разрешить? [y/N] [MCP] tools/call add_note isError=False
+🔧 add_note({"title":"mcp-test","text":"проверка подтверждения записи"}) -> Заметка сохранена: workspace/notes/mcp-test.md (29 символов)
+[шаг 1: model=gpt-oss:latest оценка=710 in=676 out=72 finish=stop]
+🤖 Заметка сохранена: workspace/notes/mcp-test.md (29 символов)

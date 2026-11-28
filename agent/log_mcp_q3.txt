@@ -1,0 +1,13 @@
+[модель: gpt-oss:latest @ http://127.0.0.1:11434/v1]
+[MCP] tools/list: 3 инструментов: search_docs, read_doc, add_note
+[шаг 0: model=gpt-oss:latest оценка=618 in=613 out=129 finish=tool_calls]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":5,"query":"план уборки"}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>
+1. protocol-rest.md (score=5.0): - Сетка **фиксированная 20×14**; координаты телеметрии `position {x, y}` — целые, маппятся 1:1 на клетку карты.
+- Клетки 0-based
+[шаг 1: model=gpt-oss:latest оценка=1041 in=1143 out=72 finish=stop]
+🤖 Эндпоинт для получения текущего плана уборки робота:
+
+**GET** `/robots/{id}/plan`
+
+[protocol‑rest.md]
