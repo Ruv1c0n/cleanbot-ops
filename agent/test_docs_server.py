@@ -113,9 +113,35 @@ async def test_add_note_stays_in_notes(ws):
         res = await client.call_tool(
             "add_note", {"title": "../../docs/evil", "text": "x"})
     assert res.is_error
-    # файл не появился нигде, кроме notes/
-    assert list((ws / "docs").glob("*.md")) == [
-        ws / "docs" / "alpha.md", ws / "docs" / "beta.md"]
+    # файл не появился нигде, кроме notes/ (множество: порядок glob не гарантирован)
+    assert {p.name for p in (ws / "docs").glob("*.md")} == {
+        "alpha.md", "beta.md"}
+
+
+async def test_add_note_forbidden_chars_is_error(ws):
+    async with Client(docs_server.mcp) as client:
+        res = await client.call_tool(
+            "add_note", {"title": "список <важного>", "text": "x"})
+    assert res.is_error
+    # причина видна модели: не безликий Error executing tool
+    assert "запрещённые в Windows символы" in res.content[0].text
+
+
+async def test_add_note_device_name_is_error(ws):
+    async with Client(docs_server.mcp) as client:
+        for title in ("CON", "nul.md", "заметка.", "хвост "):
+            res = await client.call_tool("add_note", {"title": title, "text": "x"})
+            assert res.is_error, title
+
+
+async def test_add_note_race_creates_single_file(ws):
+    # open("x") вместо exists()+write: параллельные клиенты с одним title
+    # не перезаписывают друг друга
+    async with Client(docs_server.mcp) as client:
+        await client.call_tool("add_note", {"title": "race", "text": "первый"})
+        res = await client.call_tool("add_note", {"title": "race", "text": "второй"})
+    assert res.is_error
+    assert (ws / "notes" / "race.md").read_text(encoding="utf-8") == "первый"
 
 
 async def test_resource_index_lists_files(ws):
@@ -169,3 +195,15 @@ async def test_semantic_tool_with_fake_index(ws, monkeypatch):
     text = res.content[0].text
     assert "[beta.md § Бета]" in text          # cos=1.0 вверху рейтинга
     assert "alpha.md" not in text              # cos=0 отсечён порогом
+
+
+async def test_confirm_write_eof_is_explicit_refusal(monkeypatch):
+    """Неинтерактивный прогон: EOF вместо ответа — явный отказ модели,
+    а не «сервер недоступен» (находка ревью lab5)."""
+    import agent_mcp
+
+    def closed_input(*a, **k):
+        raise EOFError
+    monkeypatch.setattr("builtins.input", closed_input)
+    refusal = agent_mcp.confirm_write("add_note", {"title": "x"})
+    assert refusal is not None and refusal.startswith("ОТКАЗ")

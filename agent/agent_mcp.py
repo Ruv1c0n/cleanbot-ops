@@ -29,8 +29,8 @@ from mcp import Client, StdioServerParameters
 # select_backend() вызывается явно (находка ревью lab4: сетевой пробинг
 # вынесен из import-time). summarize() и chat() зовут глобального клиента.
 from agent import (CONTEXT_BUDGET, ENVELOPE_CLOSE, ENVELOPE_OPEN, GUARD_SENTENCE,
-                   MAX_STEPS, STRATEGY, as_dict, chat, load_session,
-                   save_session, select_backend, summarize)
+                   MAX_STEPS, STRATEGY, _console_safe, as_dict, chat,
+                   load_session, save_session, select_backend, summarize)
 from context import estimate_tokens, ensure_context_budget
 
 # Сервер запускается тем же интерпретатором, что и агент: mcp установлен в
@@ -69,10 +69,16 @@ def confirm_write(name: str, args: dict) -> str | None:
     отказ, который уходит модели как результат инструмента."""
     if name not in WRITE_TOOLS:
         return None
-    title = args.get("title", "?")
-    answer = input(
-        f"⚠ Агент хочет создать заметку workspace/notes/{title}.md. "
-        f"Разрешить? [y/N] ")
+    title = _console_safe(str(args.get("title", "?")))
+    try:
+        answer = input(
+            f"⚠ Агент хочет создать заметку workspace/notes/{title}.md. "
+            f"Разрешить? [y/N] ")
+    except EOFError:
+        # неинтерактивный прогон (-q с пайпом): некому спросить — явный отказ,
+        # а не «сервер недоступен» (модель иначе перестаёт пользоваться тулом)
+        return ("ОТКАЗ: некому подтвердить запись (stdin закрыт). "
+                "Запроси подтверждение у пользователя интерактивно.")
     if answer.strip().lower() in ("y", "yes", "д", "да"):
         return None
     return (f"ОТКАЗ: пользователь не разрешил запись заметки {title!r}. "
@@ -131,8 +137,12 @@ async def run_agent_mcp(mcp: Client, messages: list, tools: list,
         for call in msg.tool_calls:
             result = await call_tool_safe(mcp, call.function.name,
                                           call.function.arguments)
+            # эхо тулов гасит ANSI/непечатаемые, как в agent.py (находка
+            # ревью lab4): содержимое документов не должно имитировать
+            # системный вывод и переписывать заголовок терминала
             print(f"🔧 {call.function.name}"
-                  f"({call.function.arguments}) -> {result[:200]}")
+                  f"({_console_safe(call.function.arguments)})"
+                  f" -> {_console_safe(result)[:200]}")
             messages.append(
                 {"role": "tool", "tool_call_id": call.id, "content": result})
         save_session(session_id, messages)

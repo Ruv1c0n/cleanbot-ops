@@ -85,12 +85,54 @@ def read_doc(name: str) -> str:
     обрезанный до 4000 символов. Для поиска по словам внутри документов
     используй search_docs; для списка всех файлов — ресурс docs://index.
     """
-    path = safe_path(docs_dir(), name)
-    if not path.is_file():
+    try:
+        path = safe_path(docs_dir(), name)
+        if not path.is_file():
+            raise ToolError(
+                f"файл {name!r} не найден в docs/; список файлов — ресурс docs://index"
+            )
+        return path.read_text(encoding="utf-8")[:4000]
+    except ToolError:
+        raise
+    except (ValueError, OSError, UnicodeError) as e:
+        # null-байт в name (ValueError), недопустимые для ФС символы/ошибки
+        # диска (OSError), суррогаты (UnicodeError): SDK прячет причину
+        # Unexpected-исключения от модели — даём внятный отказ сами
+        raise ToolError(f"не удалось прочитать {name!r}: {e}") from e
+
+
+# символы, запрещённые в именах файлов Windows, и резервные имена устройств
+# (CON, NUL, COM1...): до них модель может дойти по инъекции из docs, а
+# OSError от записи SDK оборачивает в безпричинный isError (находка ревью)
+_FORBIDDEN_CHARS = '<>:"|?*'
+_WINDOWS_DEVICES = {"con", "prn", "aux", "nul"} | {
+    f"com{i}" for i in range(1, 10)} | {f"lpt{i}" for i in range(1, 10)}
+_TITLE_MAX = 200
+
+
+def _validate_note_title(title: str) -> None:
+    """Отказ с понятным текстом на всё, что Windows не примет как имя файла."""
+    if not title.strip():
+        raise ToolError("title не может быть пустым")
+    # разделители пути запрещены в самом имени: заметка — один файл в notes/,
+    # а не дерево папок (safe_path ниже — второй рубеж на случай '../')
+    if "/" in title or "\\" in title or title in (".", ".."):
         raise ToolError(
-            f"файл {name!r} не найден в docs/; список файлов — ресурс docs://index"
-        )
-    return path.read_text(encoding="utf-8")[:4000]
+            f"title {title!r} должен быть именем файла без разделителей пути")
+    bad = set(title) & set(_FORBIDDEN_CHARS)
+    if bad:
+        raise ToolError(
+            f"title {title!r} содержит запрещённые в Windows символы: "
+            f"{''.join(sorted(bad))}")
+    if len(title) > _TITLE_MAX:
+        raise ToolError(f"title длиннее {_TITLE_MAX} символов")
+    # хвостовые точки/пробелы Windows отбрасывает молча — имя не совпадёт
+    # с запрошенным; проверка длиннее — это и защита от «title = ".."»-хвостов
+    if title != title.rstrip(". "):
+        raise ToolError(f"title {title!r} не должен заканчиваться точкой или пробелом")
+    if title.split(".")[0].lower() in _WINDOWS_DEVICES:
+        raise ToolError(
+            f"title {title!r} — резервное имя устройства Windows; выбери другое")
 
 
 @mcp.tool(annotations=ToolAnnotations(destructive_hint=False))
@@ -102,22 +144,23 @@ def add_note(title: str, text: str) -> str:
     не в код). Перезаписать существующую заметку нельзя: при совпадении
     имени вернёт ошибку — предложи пользователю другое имя.
     """
-    if not title.strip():
-        raise ToolError("title не может быть пустым")
-    # разделители пути запрещены в самом имени: заметка — один файл в notes/,
-    # а не дерево папок (safe_path ниже — второй рубеж на случай '../')
-    if "/" in title or "\\" in title or title in (".", ".."):
-        raise ToolError(
-            f"title {title!r} должен быть именем файла без разделителей пути"
-        )
+    _validate_note_title(title)
     NOTES_DIR.mkdir(exist_ok=True)
-    path = safe_path(NOTES_DIR, title)
-    note = path.with_suffix(".md")
-    if note.exists():
+    try:
+        path = safe_path(NOTES_DIR, title)
+        note = path.with_suffix(".md")
+        # open("x") создаёт файл атомарно: гонка двух клиентов с одним
+        # title не перезапишет существующую заметку (exists()+write — TOCTOU)
+        with note.open("x", encoding="utf-8") as f:
+            f.write(text)
+    except ToolError:
+        raise
+    except FileExistsError:
         raise ToolError(
-            f"заметка {note.name!r} уже существует; выбери другое имя"
-        )
-    note.write_text(text, encoding="utf-8")
+            f"заметка {(NOTES_DIR / title).with_suffix('.md').name!r} "
+            "уже существует; выбери другое имя")
+    except (ValueError, OSError, UnicodeError) as e:
+        raise ToolError(f"не удалось сохранить заметку {title!r}: {e}") from e
     return f"Заметка сохранена: workspace/notes/{note.name} ({len(text)} символов)"
 
 
@@ -136,10 +179,13 @@ def docs_index() -> str:
     lines = ["# Документация cleanbot-ops", ""]
     for path in sorted(docs_dir().glob("*.md")):
         title = ""
-        for line in path.read_text(encoding="utf-8").splitlines():
-            if line.startswith("#"):
-                title = line.lstrip("#").strip()
-                break
+        # читаем построчно до первого заголовка, а не файл целиком:
+        # индекс открывается на каждый list_resources
+        with path.open(encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("#"):
+                    title = line.lstrip("#").strip()
+                    break
         lines.append(f"- {path.name} — {title}")
     return "\n".join(lines)
 
