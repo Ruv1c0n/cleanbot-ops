@@ -6,6 +6,7 @@
 docs_server.mcp в памяти (как в test_docs_server.py): подпроцесса и сети нет.
 """
 import json
+import sys
 from types import SimpleNamespace
 
 import pytest
@@ -32,11 +33,13 @@ class Stub:
     или последовательность строк по порядку вызовов."""
 
     def __init__(self, *, critic=(False, True), decision="не JSON",
-                 query="BRUSH_JAMMED", notes="1. Щётка заклинена [alpha.md]"):
+                 query="BRUSH_JAMMED", notes="1. Щётка заклинена [alpha.md]",
+                 split="RESET ошибка\nзаряд батареи"):
         self.critic = list(critic)
         self.critic_raw = None              # сырой ответ critic вместо JSON
         self.decision = decision
         self.query = query
+        self.split = split
         self.notes_text = notes
         self.calls = []                     # (role, system, user) по порядку
 
@@ -44,6 +47,8 @@ class Stub:
         role = ma.role_of(system)
         self.calls.append((role, system, user))
         if role == "researcher":
+            if "Разбей задачу" in system:          # бонус: разбиение на подзапросы
+                return self.split
             if "поисковый запрос" in system:
                 return self.query
             return self.notes_text
@@ -179,7 +184,7 @@ def test_critic_bad_draft_without_source_is_rejected(stub):
     state = {"task": "q", "log": [], "rounds": 0,
              "notes": "1. RESET выводит из ERROR [beta.md]", "draft": "Нужно сделать RESET."}
     assert ma.critic(state)["review"] == {
-        "ok": False, "comments": "в черновике нет ни одной ссылки [файл.md]"}
+        "ok": False, "comments": "в черновике нет ни одной ссылки на файл .md"}
 
 
 def test_critic_rejects_invented_source(stub):
@@ -189,6 +194,16 @@ def test_critic_rejects_invented_source(stub):
              "draft": "Нужно сделать RESET [alpha.md]."}
     review = ma.critic(state)["review"]
     assert review["ok"] is False and "[alpha.md] отсутствует в заметках" in review["comments"]
+
+
+def test_source_problems_accepts_any_mention_of_file():
+    """Источник считается названным при любом оформлении и после нормализации
+    псевдодефисов: gpt-oss пишет «(protocol‑rest.md)» с U+2011."""
+    notes = "1. RESET — только из ERROR (protocol\u2011rest.md)"
+    assert ma.source_problems("Сделайте RESET [protocol-rest.md].", ma.normalize(notes)) == []
+    assert ma.source_problems("Сделайте RESET [commands.md].", ma.normalize(notes)) == [
+        "источник [commands.md] отсутствует в заметках"]
+    assert ma.source_problems("Заметок нет", "") == []
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -202,14 +217,26 @@ def test_parse_json_object(raw, expected):
     assert ma.parse_json_object(raw) == expected
 
 
-@pytest.mark.parametrize("text, query", [
-    ('"BRUSH_JAMMED сброс"\n\nПояснение', "BRUSH_JAMMED сброс"),
-    ("```\nRESET\n```", "RESET"),
-    ("  «ошибка сброс»  ", "ошибка сброс"),
-    ("", ""), ("   \n\n```\n```", ""),
+@pytest.mark.parametrize("text, expected", [
+    # каждая непустая строка — запрос; extract_query берёт первый
+    ('"BRUSH_JAMMED сброс"\n\nПояснение', ["BRUSH_JAMMED сброс", "Пояснение"]),
+    ("```\nRESET\n```", ["RESET"]),
+    ("- RESET ошибка\n2) заряд батареи\n* RESET ошибка", ["RESET ошибка", "заряд батареи"]),
+    ("1. расписание\n2. план\n3. сессии\n4. журнал", ["расписание", "план", "сессии"]),
+    ("400 ошибка валидации", ["400 ошибка валидации"]),     # цифра — не маркер списка
+    ("", []), ("   \n\n```\n```", []),
 ])
-def test_extract_query(text, query):
-    assert ma.extract_query(text) == query
+def test_extract_queries(text, expected):
+    assert ma.extract_queries(text) == expected
+    assert ma.extract_query(text) == (expected[0] if expected else "")
+
+
+def test_normalize_fixes_lookalike_hyphens():
+    """gpt-oss пишет U+2011 в именах файлов: без нормализации «protocol‑rest.md»
+    не совпадал с именем файла (поймано живым прогоном)."""
+    raw = "см. [protocol\u2011rest.md], режим dry\u2011sweep и\u00a0слово"
+    assert ma.normalize(raw) == "см. [protocol-rest.md], режим dry-sweep и слово"
+    assert ma.normalize("1–3 и — тире") == "1–3 и — тире"     # типографика не трогается
 
 
 def test_role_is_read_from_prompt_head():
@@ -351,6 +378,39 @@ async def test_researcher_appends_notes_on_second_visit(stub, fake_search):
     out = await ma.researcher(state)
     assert out["notes"] == "1. Щётка заклинена [alpha.md]"   # дубликат не добавлен
     assert "Уже найдено" in stub.users("researcher")[0]
+
+
+async def test_researcher_second_visit_sees_critic_comments(stub):
+    """Когда LLM-супервизор возвращает researcher после отказа critic, запрос
+    формулируется под недостающие факты — замечания critic доходят до researcher."""
+    state = {"task": "q", "log": [], "notes": "1. Факт [alpha.md]",
+             "review": {"ok": False, "comments": "нет фактов о расписании"}}
+    await ma.researcher(state)
+    brief = stub.users("researcher")[0]
+    assert "нет фактов о расписании" in brief and "за недостающими фактами" in brief
+
+
+async def test_researcher_parallel_searches_subqueries(stub, fake_search, monkeypatch):
+    """Бонус: 2–3 подзапроса ищутся параллельно, вызовов модели столько же,
+    сколько у одного запроса (2)."""
+    monkeypatch.setattr(ma, "WORKERS", {**ma.WORKERS, "researcher": ma.researcher_parallel})
+    stub.split = "```\n- RESET ошибка\n- заряд батареи RETURNING\n- RESET ошибка\n```"
+    final = await ma.run_graph("вопрос")
+    assert fake_search == ["RESET ошибка", "заряд батареи RETURNING"]   # без повтора
+    assert stub.count("researcher") == 2
+    assert "researcher: search_docs('заряд батареи RETURNING')" in final["log"]
+
+
+async def test_collect_skips_empty_results(stub, fake_search, monkeypatch):
+    async def mixed(query, limit=3):
+        return ("ОШИБКА: пусто" if query == "пусто"
+                else context.wrap_docs(f"1. alpha.md (score=1): {query}"))
+
+    monkeypatch.setattr(ma, "search", mixed)
+    out = await ma.collect({"task": "q", "log": []}, ["пусто", "RESET"])
+    assert out["notes"] == "1. Щётка заклинена [alpha.md]"     # из непустого результата
+    out = await ma.collect({"task": "q", "log": []}, ["пусто"])
+    assert out["notes"].startswith(ma.NOT_FOUND) and stub.count("researcher") == 1
 
 
 # ---------- шаг 4: LLM-супервизор ----------
@@ -496,3 +556,38 @@ def test_ask_requires_selected_backend(monkeypatch):
     monkeypatch.setattr(agent, "client", None)
     with pytest.raises(RuntimeError, match="select_backend"):
         ma.ask(ma.WRITER_PROMPT, "задача")
+
+
+@pytest.mark.parametrize("extra", [[], ["--loop"], ["--supervisor", "llm", "--max-llm-steps", "3"]])
+def test_cli_runs_on_stub(stub, fake_search, monkeypatch, tmp_path, capsys, extra):
+    """main() целиком на заглушке: и граф, и цикл, и LLM-режим доходят до ответа,
+    --save пишет JSON с трассой и токенами. Ловит ошибки самой CLI-обвязки
+    (anyio.run не принимает именованные аргументы — поймано живым прогоном)."""
+
+    class FakeClient:                      # вместо запуска MCP-сервера подпроцессом
+        def __init__(self, params):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+    monkeypatch.setattr(ma, "Client", FakeClient)
+    monkeypatch.setattr(agent, "select_backend", lambda: None)
+    # main() меняет модульные константы — monkeypatch вернёт им исходные значения
+    monkeypatch.setattr(ma, "MAX_ROUNDS", ma.MAX_ROUNDS)
+    monkeypatch.setattr(ma, "MAX_LLM_STEPS", ma.MAX_LLM_STEPS)
+    monkeypatch.setattr(ma, "VERBOSE", ma.VERBOSE)
+    saved = tmp_path / "run.json"
+    monkeypatch.setattr(sys, "argv", ["multi_agent.py", "вопрос", "--quiet",
+                                      "--save", str(saved), *extra])
+    ma.main()
+    assert ma.MAX_LLM_STEPS == (3 if "--max-llm-steps" in extra else 6)
+    assert ma.VERBOSE is False
+    data = json.loads(saved.read_text(encoding="utf-8"))
+    assert data["task"] == "вопрос" and data["state"]["draft"].startswith("Нужно")
+    assert hops(data["state"]["log"])[-1] == ma.END
+    assert data["supervisor"] == ("llm" if "--supervisor" in extra else "rule")
+    assert data["usage"]["calls"] == 0 and "Ответ:" in capsys.readouterr().out
