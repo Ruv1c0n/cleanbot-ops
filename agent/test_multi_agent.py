@@ -47,9 +47,9 @@ class Stub:
         role = ma.role_of(system)
         self.calls.append((role, system, user))
         if role == "researcher":
-            if "Разбей задачу" in system:          # бонус: разбиение на подзапросы
+            if system == ma.RESEARCHER_SPLIT:          # бонус: разбиение на подзапросы
                 return self.split
-            if "поисковый запрос" in system:
+            if system == ma.RESEARCHER_ASK:            # сформулировать запрос
                 return self.query
             return self.notes_text
         if role == "writer":
@@ -69,6 +69,9 @@ class Stub:
 
     def users(self, role):
         return [user for r, _, user in self.calls if r == role]
+
+    def systems(self, role):
+        return [system for r, system, _ in self.calls if r == role]
 
 
 REAL_SEARCH = ma.search       # настоящий search (tools/call) — до любых подмен
@@ -186,14 +189,20 @@ def test_critic_non_json_is_not_ok_not_crash(stub, raw):
     assert out["rounds"] == 1                            # раунд всё равно посчитан
 
 
-def test_critic_bad_draft_without_source_is_rejected(stub):
+@pytest.mark.parametrize("check, expected", [
+    (True, {"ok": False, "comments": "в черновике нет ни одной ссылки на файл .md"}),
+    (False, {"ok": True, "comments": ""}),        # выключен: вердикт модели проходит как есть
+])
+def test_critic_bad_draft_without_source_is_rejected(stub, monkeypatch, check, expected):
     """Заведомо плохой черновик (факт без ссылки) — ok: false, даже если модель
-    сказала ok: true: источник проверяет код, а не внимательность модели."""
+    сказала ok: true: источник проверяет код, а не внимательность модели.
+    CRITIC_CHECK_SOURCES=False (эксперимент «испорченный телефон») проверку
+    снимает — остаётся только модель."""
     stub.critic = [True]
+    monkeypatch.setattr(ma, "CRITIC_CHECK_SOURCES", check)
     state = {"task": "q", "log": [], "rounds": 0,
              "notes": "1. RESET выводит из ERROR [beta.md]", "draft": "Нужно сделать RESET."}
-    assert ma.critic(state)["review"] == {
-        "ok": False, "comments": "в черновике нет ни одной ссылки на файл .md"}
+    assert ma.critic(state)["review"] == expected
 
 
 def test_critic_rejects_invented_source(stub):
@@ -328,6 +337,17 @@ async def test_trace_shortens_when_critic_ok_first_time(stub, fake_search):
     assert final["rounds"] == 1 and stub.count("writer") == 1
 
 
+async def test_max_rounds_stops_unsatisfied_critic(stub, fake_search):
+    """Critic не принимает ни один черновик: после MAX_ROUNDS раундов граф
+    заканчивается с последним (непринятым) черновиком, а не крутится вечно."""
+    stub.critic = []
+    final = await ma.run_graph("вопрос")
+    assert hops(final["log"]) == ["researcher", "writer", "critic", "writer", "critic", ma.END]
+    assert final["rounds"] == ma.MAX_ROUNDS == 2 and final["review"]["ok"] is False
+    assert (stub.count("writer"), stub.count("critic")) == (2, 2)
+    assert final["draft"] == "Нужно сделать RESET [alpha.md]."   # ответ всё равно есть
+
+
 async def test_recursion_limit_stops_never_satisfied_critic(stub, fake_search, monkeypatch):
     """Critic вечно недоволен, MAX_ROUNDS убран: граф останавливает только
     recursion_limit — исключением, а не ответом."""
@@ -460,7 +480,13 @@ async def test_search_error_means_no_facts(stub, monkeypatch):
     final = await ma.run_graph("вопрос")
     assert final["notes"].startswith(ma.NOT_FOUND)
     assert stub.count("researcher") == 1           # выписывать факты не из чего
-    assert ma.NOT_FOUND in stub.users("writer")[0]  # writer честно скажет «не найдено»
+    # writer получает «не найдено» и инструкцию ответить одной фразой без источников;
+    # черновик с фактом (заглушка пишет его всегда) до ответа не доходит
+    assert ma.NOT_FOUND in stub.users("writer")[0]
+    system = stub.systems("writer")[0]
+    assert "ответь ровно одной фразой" in system and "без источников и без догадок" in system
+    assert final["rounds"] == 2 and final["review"]["ok"] is False
+    assert "в заметках «не найдено», а черновик не говорит об этом" in final["review"]["comments"]
 
 
 async def test_search_nothing_found(stub, monkeypatch):
@@ -473,13 +499,32 @@ async def test_search_nothing_found(stub, monkeypatch):
     assert stub.count("researcher") == 1
 
 
+async def test_empty_query_falls_back_to_the_task(stub, fake_search):
+    """Модель ответила на просьбу сформулировать запрос одними кавычками:
+    запросом становится сама задача, а не пустая строка (сервер ответил бы
+    «ОШИБКА: query не может быть пустым», и прогон кончился бы ложным «не
+    найдено» — находка ревью)."""
+    stub.query = '""'
+    await ma.researcher({"task": "Как вывести робота из ошибки?", "log": []})
+    assert fake_search == ["Как вывести робота из ошибки?"]
+
+
 async def test_unavailable_server_is_error_string(monkeypatch):
+    seen = []
+
     class BrokenClient:
-        def __init__(self, *args, **kwargs):
-            raise OSError("python not found")
+        def __init__(self, params):
+            seen.append(params)
+
+        async def __aenter__(self):
+            raise OSError("python not found")       # сервер не смог запуститься
+
+        async def __aexit__(self, *exc):
+            pass
 
     monkeypatch.setattr(ma, "Client", BrokenClient)
     assert (await ma.search("x")).startswith("ОШИБКА: MCP-сервер недоступен")
+    assert seen == [ma.SERVER]                  # тот же сервер, что у агента лаб. 5
 
 
 async def test_researcher_appends_notes_on_second_visit(stub, fake_search):
@@ -675,6 +720,42 @@ async def test_llm_supervisor_no_round_limit_does_not_crash(stub, fake_search, m
         await ma.run_graph("вопрос", mode="llm", recursion_limit=30)
 
 
+def test_choice_without_round_limit(stub, monkeypatch):
+    """Тот же случай без графа: решение модели проверяется напрямую. Пока
+    лимит раундов убран, закончить можно только принятый черновик. Ответ
+    заглушки-супервизора «не JSON» до check_choice не доходит, поэтому без
+    этого теста ветки MAX_ROUNDS=None не выполняются ни разу."""
+    monkeypatch.setattr(ma, "MAX_ROUNDS", None)
+    state = {"draft": "черновик", "rounds": 99}
+    refused = ma.check_choice("FINISH", {**state, "review": {"ok": False, "comments": ""}},
+                              "writer")
+    assert refused == ("writer", "FINISH при непринятом черновике")
+    accepted = ma.check_choice("FINISH", {**state, "review": {"ok": True, "comments": ""}},
+                               "writer")
+    assert accepted == (ma.END, None)
+
+
+def test_summary_without_round_limit(monkeypatch):
+    """--no-round-limit: в сводке для модели не «из None», а «без лимита»."""
+    monkeypatch.setattr(ma, "MAX_ROUNDS", None)
+    brief = ma.summary({"task": "q", "rounds": 0})
+    assert brief.endswith("rounds: 0 из без лимита; последний воркер: нет.")
+
+
+async def test_llm_supervisor_gets_state_summary(stub):
+    """Сводка для модели: есть ли заметки и черновик, отзыв critic, номер
+    раунда, последний воркер; замечания critic — в рамке (текст из документов)."""
+    stub.critic = []
+    await ma.run_graph("вопрос", mode="llm")
+    briefs = stub.users("supervisor")
+    assert briefs[0] == ("Задача: вопрос\nnotes: нет; draft: нет; review: ещё нет; "
+                         "rounds: 0 из 2; последний воркер: нет.")
+    assert "notes: есть; draft: нет; review: ещё нет; rounds: 0 из 2;" in briefs[1]
+    assert "draft: есть; review: ещё нет; rounds: 0 из 2; последний воркер: writer." in briefs[2]
+    assert ("review: не ok, замечания:\n<<<НАЧАЛО замечания>>>\nфакт без ссылки\n"
+            "<<<КОНЕЦ замечания>>>; rounds: 1 из 2; последний воркер: critic." in briefs[3])
+
+
 # ---------- вариант без LangGraph и счётчик токенов ----------
 
 
@@ -749,9 +830,11 @@ def cli(monkeypatch):
 
     monkeypatch.setattr(ma, "Client", FakeClient)
     monkeypatch.setattr(agent, "select_backend", lambda: None)
-    # main() меняет модульные константы — monkeypatch вернёт им исходные значения
+    # main() меняет модульные константы и WORKERS["researcher"] — monkeypatch
+    # вернёт им исходные значения (WORKERS — копия: main() правит словарь на месте)
     for name in ("MAX_ROUNDS", "MAX_LLM_STEPS", "VERBOSE"):
         monkeypatch.setattr(ma, name, getattr(ma, name))
+    monkeypatch.setattr(ma, "WORKERS", dict(ma.WORKERS))
 
     def run(*args):
         monkeypatch.setattr(sys, "argv", ["multi_agent.py", *args])
@@ -784,3 +867,35 @@ def test_cli_save_failure_keeps_the_answer(cli, stub, fake_search, tmp_path, cap
     out, err = capsys.readouterr()
     assert "Ответ:" in out and "Нужно сделать RESET [alpha.md]." in out
     assert "--save: не удалось записать" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("value, expected", [("llm", "llm"), (" LLM ", "llm"), ("", "rule"),
+                                             ("rule", "rule"), ("l", "rule")])
+def test_env_mode_selects_the_default(monkeypatch, value, expected):
+    monkeypatch.setenv("SUPERVISOR_MODE", value)
+    assert ma.env_mode() == expected
+
+
+def test_cli_default_supervisor_from_env(cli, stub, fake_search, monkeypatch, tmp_path):
+    """SUPERVISOR_MODE=llm — то же, что флаг --supervisor ll: так режимами
+    можно сравнивать, не меняя команду запуска."""
+    monkeypatch.setenv("SUPERVISOR_MODE", "llm")
+    monkeypatch.setattr(ma, "MODE", ma.env_mode())
+    saved = tmp_path / "run.json"
+    cli("вопрос", "--quiet", "--save", str(saved))
+    data = json.loads(saved.read_text(encoding="utf-8"))
+    assert data["supervisor"] == "llm" and stub.count("supervisor") > 0
+
+
+@pytest.mark.parametrize("extra, error", [([], "GraphRecursionError"),
+                                          (["--loop"], "StepLimit")])
+def test_cli_no_round_limit_stops_at_the_step_limit(cli, stub, capsys, extra, error):
+    """Эксперимент «зацикливание» из CLI: critic вечно недоволен, лимита раундов
+    нет — прогон заканчивается понятным сообщением, а не трейсбеком, и граф,
+    и цикл останавливаются на одном и том же месте (3 черновика, 2 отзыва)."""
+    stub.critic = []
+    with pytest.raises(SystemExit) as e:
+        cli("вопрос", "--quiet", "--no-round-limit", "--recursion-limit", "12", *extra)
+    assert (stub.count("writer"), stub.count("critic")) == (3, 2)
+    assert error in str(e.value) and "лимитом шагов (12)" in str(e.value)
+    assert "Traceback" not in capsys.readouterr().err

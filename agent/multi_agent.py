@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Literal, TypedDict
 
 import anyio
+from langgraph.errors import GraphRecursionError
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import Command
 from mcp import Client
@@ -68,7 +69,14 @@ class State(TypedDict, total=False):
 MAX_ROUNDS = 2            # сколько раз critic может забраковать черновик
 MAX_LLM_STEPS = 6         # бюджет решений LLM-супервизора, дальше решает правило
 RECURSION_LIMIT = 20      # шаги графа: в langgraph 1.x по умолчанию 10 007
-MODE = "llm" if os.getenv("SUPERVISOR_MODE", "").lower() == "llm" else "rule"
+
+
+def env_mode() -> str:
+    """Режим супервизора по умолчанию: $SUPERVISOR_MODE=llm, иначе правило."""
+    return "llm" if os.getenv("SUPERVISOR_MODE", "").strip().lower() == "llm" else "rule"
+
+
+MODE = env_mode()
 
 # Роли различаются по началу системного промпта («Ты <роль>.») — так же их
 # различает заглушка в test_multi_agent.py и счётчик токенов в ask().
@@ -354,7 +362,8 @@ async def collect(state: State, queries: list[str]) -> dict:
 async def researcher(state: State) -> dict:
     """Один запрос: модель формулирует его, search_docs ищет на MCP-сервере,
     модель выписывает факты с источниками."""
-    query = extract_query(await ask_async(RESEARCHER_ASK, await research_brief(state)))
+    query = (extract_query(await ask_async(RESEARCHER_ASK, await research_brief(state)))
+             or state["task"][:200])   # модель ответила одними кавычками — ищем по задаче
     return await collect(state, [query])
 
 
@@ -501,7 +510,8 @@ def summary(state: State) -> str:
     return (f"Задача: {state['task']}\n"
             f"notes: {'есть' if state.get('notes') else 'нет'}; "
             f"draft: {'есть' if state.get('draft') is not None else 'нет'}; "
-            f"review: {mark}; rounds: {state.get('rounds', 0)} из {MAX_ROUNDS}; "
+            f"review: {mark}; rounds: {state.get('rounds', 0)} из "
+            f"{MAX_ROUNDS if MAX_ROUNDS is not None else 'без лимита'}; "
             f"последний воркер: {state.get('last') or 'нет'}.")
 
 
@@ -611,6 +621,10 @@ async def run_team(task: str, **kwargs) -> State:
             _mcp = None
 
 
+class StepLimit(RuntimeError):
+    """Лимит шагов цикла без LangGraph исчерпан — аналог GraphRecursionError."""
+
+
 async def run_loop(task: str, *, mode: str = MODE, max_steps: int = RECURSION_LIMIT) -> State:
     """Вариант без LangGraph: тот же supervisor обычным циклом с собственным
     лимитом шагов."""
@@ -630,7 +644,7 @@ async def run_loop(task: str, *, mode: str = MODE, max_steps: int = RECURSION_LI
             update = await update
         state = {**state, **update}
         steps += 1
-    raise RuntimeError("превышен лимит шагов")
+    raise StepLimit("превышен лимит шагов")
 
 
 def usage_line(usage: dict) -> str:
@@ -702,7 +716,13 @@ def main() -> None:
     else:
         run = partial(run_team, args.task, mode=args.supervisor,
                       recursion_limit=args.recursion_limit)
-    final = anyio.run(run)
+    try:
+        final = anyio.run(run)
+    except (GraphRecursionError, StepLimit) as e:
+        # граф — GraphRecursionError, цикл — StepLimit. Так заканчивается
+        # эксперимент «зацикливание» (--no-round-limit)
+        sys.exit(f"граф остановлен лимитом шагов ({args.recursion_limit}): "
+                 f"{type(e).__name__}. Для обычного прогона уберите --no-round-limit.")
     print(report(final))                    # ответ виден даже если --save упадёт
     if args.save:
         try:

@@ -12,6 +12,7 @@ MCP-сервера, лимит MAX_STEPS). Команда — multi_agent.run_te
     python lab6_compare.py --repeat 3      # по 3 прогона: модель случайна, среднее устойчивее
     python lab6_compare.py --questions 1,3 --only team     # дозапуск в тот же файл
     python lab6_compare.py --merge a.json b.json --out variants   # общая таблица вариантов
+    python lab6_compare.py --rescore a.json b.json  # пересчёт оценок по текущей рубрике
 Результат: log_lab6_compare.json (все ответы, трассы, числа) и таблица
 формата из методички — log_lab6_compare.md. --only и --questions не стирают
 остальное: в файле остаются системы и вопросы от прошлого запуска.
@@ -41,36 +42,42 @@ from context import CONTEXT_BUDGET, STRATEGY, docs_dir
 # Вопросы к docs, ответ на которые лежит в 2+ файлах. Рубрика: «files» —
 # файлы, где лежит ответ (нужно >= 2); «facts» — регулярные выражения (по
 # нижнему регистру ответа): сколько ключевых утверждений из docs названо.
+# Ни одно выражение не должно совпадать с самим вопросом: иначе ответ,
+# который лишь пересказывает вопрос, получает очко задаром (находка ревью;
+# закреплено тестом). {id} в пути — или реальный id, вроде cleanbot-01.
+_ID = r"(?:\{id\}|\w[\w\-]*)"
 QUESTIONS = [
     {"q": "Робот встал с ошибкой BRUSH_JAMMED во время влажной уборки. "
           "Как вернуть его в работу и что изменить в расписании?",
      "files": ["troubleshooting.md", "commands.md", "schedules.md", "protocol-rest.md"],
-     "facts": [r"reset", r"idle", r"dry_sweep|сух", r"wet_mopping|влажн"]},
+     "facts": [r"reset", r"idle", r"dry_sweep|сух", r"wet_mopping"]},
     {"q": "Как настроить запуск уборки каждый вторник в 09:30 и что произойдёт, "
           "если робот в этот момент будет заряжаться?",
      "files": ["schedules.md", "protocol-rest.md", "faq.md", "settings.md"],
-     "facts": [r"put\s+`?/robots/\{id\}/schedules", r"dayofweek`?\s*[=:]\s*`?2|вторник",
-               r"09:30", r"idle", r"пропущ|пропуск|не выполн", r"15\s*сек"]},
+     "facts": [r"put\s+`?/robots/" + _ID + r"/schedules",
+               r"dayofweek[\"`']?\s*[=:]\s*[\"`']?2\b",
+               r"time[\"`']?\s*[=:]\s*[\"`']?09:30", r"idle",
+               r"пропущ|пропуск|не выполн", r"15\s*сек"]},
     {"q": "Нужно заменить план уборки робота. Как это сделать через API, какие "
           "ошибки возможны и когда новый план начнёт действовать?",
      "files": ["plan.md", "protocol-rest.md"],
-     "facts": [r"put\s+`?/robots/\{id\}/plan", r"20\s*[×x*]\s*14", r"\b400\b", r"\b404\b",
-               r"следующ\w*\s+(start|запуск)"]},
+     "facts": [r"put\s+`?/robots/" + _ID + r"/plan", r"20\s*[×x*]\s*14", r"\b400\b",
+               r"\b404\b", r"следующ\w*\s+(start|запуск)"]},
     {"q": "Как получить историю уборок робота за период через API и что случится "
           "с этой историей и расписаниями при перезапуске симулятора?",
      "files": ["sessions.md", "protocol-rest.md", "faq.md"],
-     "facts": [r"get\s+`?/robots/\{id\}/sessions", r"\bfrom\b.*\bto\b", r"iso-?8601",
+     "facts": [r"get\s+`?/robots/" + _ID + r"/sessions", r"\bfrom\b.*\bto\b", r"iso-?8601",
                r"startedat|старт", r"сбрасыва", r"заново", r"\b40\b|сорок"]},
     {"q": "Робот не выполняет команду PAUSE — отвечает отказом. По каким причинам "
           "это возможно и как узнать точную причину?",
      "files": ["commands.md", "protocol-rest.md", "settings.md", "troubleshooting.md"],
-     "facts": [r"illegal_state", r"cleaning", r"paused|resume", r"/logs",
-               r"requestid|reason|причин"]},
+     "facts": [r"illegal_state", r"cleaning", r"paused|resume", r"/logs", r"requestid|reason"]},
 ]
 
 SESSION = "lab6-compare"          # id сессии одного агента (история не сохраняется)
 RETRIES = 2                       # повторов прогона после аварии модели
 FAILURES: list[dict] = []         # аварии модели текущего запуска (для отчёта)
+STEP_LIMIT = "Достигнут лимит шагов"   # так agent_mcp отвечает, когда шаги кончились
 
 
 def score(answer: str, spec: dict) -> dict:
@@ -139,11 +146,13 @@ def run_single(question: str) -> dict:
 
 
 async def single_agent(question: str) -> str:
-    """Цикл одного агента на свежей истории; инструменты — с MCP-сервера."""
+    """Цикл одного агента на свежей истории (system + вопрос); инструменты —
+    с MCP-сервера. История не читается и не пишется: прогон не зависит от
+    того, что лежит в sessions/ (save_session подменён в run_single)."""
     async with Client(SERVER) as mcp:
         tools = [to_openai(t) for t in (await mcp.list_tools()).tools]
-        messages = agent.load_session(SESSION, SYSTEM_PROMPT_MCP)
-        messages.append({"role": "user", "content": question})
+        messages = [{"role": "system", "content": SYSTEM_PROMPT_MCP},
+                    {"role": "user", "content": question}]
         return await agent_mcp.run_agent_mcp(
             mcp, messages, tools, SESSION, STRATEGY, CONTEXT_BUDGET)
 
@@ -151,15 +160,15 @@ async def single_agent(question: str) -> str:
 # ---------- команда (лаб. 6) ----------
 
 def run_team(question: str, mode: str, search: str = "single") -> dict:
-    verbose, ma.VERBOSE = ma.VERBOSE, False
-    ma.WORKERS["researcher"] = (ma.researcher_parallel if search == "parallel"
-                                else ma.researcher)
+    verbose, researcher = ma.VERBOSE, ma.WORKERS["researcher"]
+    ma.VERBOSE, ma.WORKERS["researcher"] = False, (
+        ma.researcher_parallel if search == "parallel" else ma.researcher)
     console, started = io.StringIO(), time.time()
     try:
         with contextlib.redirect_stdout(console):
             final = anyio.run(partial(ma.run_team, question, mode=mode))
     finally:
-        ma.VERBOSE = verbose
+        ma.VERBOSE, ma.WORKERS["researcher"] = verbose, researcher
     return {"answer": final.get("draft", ""), "state": final, "usage": ma.USAGE.snapshot(),
             "seconds": round(time.time() - started, 1), "console": console.getvalue()}
 
@@ -185,6 +194,11 @@ def summarize(runs: list[dict]) -> dict:
             "files": mean([len(r["score"]["files_wanted"]) for r in runs])}
 
 
+def limited(runs: list[dict]) -> int:
+    """Прогоны одного агента, упёршиеся в лимит шагов: ответа нет, оценка 0."""
+    return sum(1 for r in runs if r["answer"].startswith(STEP_LIMIT))
+
+
 def verdict(single: dict, team: dict) -> str:
     """Чей ответ лучше: сначала факты, при равенстве — число файлов-источников."""
     a = (round(single["facts"], 1), round(single["files"], 1))
@@ -203,6 +217,8 @@ def tokens(cell: dict) -> str:
 
 
 def table(rows: list[dict]) -> str:
+    """Таблица по шаблону из методички; под ней — сколько прогонов одного
+    агента оборвал лимит шагов (эти ответы оценены в 0)."""
     head = ("| N | Вопрос | 1 агент: вызовы / токены (prompt + completion) | "
             "команда: вызовы / токены | Чей ответ лучше |\n"
             "|---|---|---|---|---|")
@@ -225,6 +241,11 @@ def table(rows: list[dict]) -> str:
                  f"{tokens(dict(zip(('calls', 'prompt', 'completion'), total['team'])))} | "
                  f"команда {tally['команда']} : 1 агент {tally['1 агент']}, "
                  f"паритет {tally['паритет']} |")
+    single_runs = [run for row in rows for run in row["single"]]
+    stopped = limited(single_runs)
+    if stopped:
+        lines += ["", f"Один агент не уложился в лимит шагов в {stopped} из "
+                      f"{len(single_runs)} прогонов — ответа нет, оценка 0."]
     return "\n".join(lines)
 
 
@@ -235,10 +256,12 @@ def label(meta: dict) -> str:
 
 
 def cell(summary: dict, runs: list[dict]) -> str:
-    """Клетка сводной таблицы: вызовы, токены, факты рубрики, файлы-источники,
-    сколько прогонов закончились неодобренным черновиком (для команды)."""
+    """Клетка сводной таблицы: вызовы, токены, факты рубрики, файлы-источники;
+    сколько прогонов не одобрены critic (команда) или оборваны лимитом шагов
+    (один агент)."""
     unapproved = sum(1 for r in runs if r.get("state", {}).get("review", {}).get("ok") is False)
-    tail = f"; не одобрано {unapproved}/{len(runs)}" if unapproved else ""
+    marks = ((unapproved, "не одобрено"), (limited(runs), "лимит шагов"))
+    tail = "".join(f"; {text} {count}/{len(runs)}" for count, text in marks if count)
     return (f"{fmt(summary['calls'])} выз. / {fmt(summary['prompt'] + summary['completion'])} ток.; "
             f"факты {fmt(summary['facts'])}/{summary['facts_total']}; "
             f"файлы {fmt(summary['files'])}{tail}")
@@ -309,6 +332,45 @@ def load_previous(path: Path, team_mode: str, search: str) -> dict[int, dict]:
     return {row["n"]: row for row in data["rows"]}
 
 
+def write(out: str, meta: dict, rows: list[dict]) -> None:
+    """JSON со всеми прогонами и md-таблицу по шаблону из методички. Вопросы —
+    по номерам: после --questions 2,4 иначе шли бы 1, 3, 5, 2, 4 (находка ревью)."""
+    rows = sorted(rows, key=lambda row: row["n"])
+    models = sorted({m for row in rows for side in ("single", "team")
+                     for run in row[side] for m in run["usage"]["models"]})
+    runs = runs_per_system(rows)
+    Path(out + ".json").write_text(json.dumps(
+        {**meta, "repeat": runs, "models": models, "rows": rows},
+        ensure_ascii=False, indent=2), encoding="utf-8")
+    Path(out + ".md").write_text(
+        f"<!-- модели: {', '.join(models)}; супервизор команды: {meta['team_mode']}; "
+        f"поиск: {meta['search']}; прогонов: {runs_line(runs)}; "
+        f"аварий модели: {len(meta.get('model_failures', []))} -->\n"
+        + table(rows) + "\n",
+        encoding="utf-8")
+
+
+def rescore(path: Path) -> None:
+    """Пересчитывает оценки, сводки и вердикты по сохранённым ответам: рубрика
+    уточнена после прогона, а гнать модель заново не нужно — ответы, трассы
+    и токены в файле не меняются."""
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rows = []
+    for saved in data["rows"]:
+        row = {**saved, **QUESTIONS[saved["n"] - 1]}       # рубрика — текущая
+        for side in ("single", "team"):
+            for run in row[side]:
+                run["score"] = score(run["answer"], row)
+        row["summary"] = {side: summarize(row[side]) if row[side] else None
+                          for side in ("single", "team")}
+        row["verdict"] = (verdict(row["summary"]["single"], row["summary"]["team"])
+                          if row["single"] and row["team"] else "")
+        rows.append(row)
+    write(str(path.with_suffix("")),
+          {"team_mode": data["team_mode"], "search": data["search"],
+           "model_failures": data.get("model_failures", [])}, rows)
+
+
 def model_failure(exc: BaseException) -> bool:
     """Авария модели — ответ 5xx или обрыв соединения (openai.APIError): сама
     или единственная внутри группы исключений, которой её оборачивает anyio.
@@ -340,6 +402,9 @@ def main() -> None:
     parser.add_argument("--merge", nargs="+", metavar="JSON",
                         help="без прогонов: собрать сводную таблицу вариантов из файлов "
                              "результатов (без --merge — обычный прогон)")
+    parser.add_argument("--rescore", nargs="+", metavar="JSON",
+                        help="без прогонов: пересчитать оценки сохранённых ответов "
+                             "по текущей рубрике")
     parser.add_argument("--repeat", type=int, default=1, help="прогонов на систему на вопрос")
     parser.add_argument("--questions", default="1,2,3,4,5",
                         help="номера вопросов через запятую (остальные остаются от прошлого "
@@ -362,26 +427,15 @@ def main() -> None:
             f"прогонов: {runs_line(sources[0]['repeat'])} -->\n"
             + wide_table(sources) + "\n", encoding="utf-8")
         return
+    if args.rescore:
+        for path in args.rescore:
+            rescore(Path(path))
+        return
 
     agent.select_backend()
     wanted = {int(n) for n in args.questions.split(",")}
     old = load_previous(Path(args.out + ".json"), args.team_mode, args.search)
-
-    def save(rows: list[dict]) -> None:
-        """Перезаписывает результаты после каждого вопроса: долгий прогон видно
-        и в процессе, и после обрыва."""
-        models = sorted({m for row in rows for side in ("single", "team")
-                         for run in row[side] for m in run["usage"]["models"]})
-        runs = runs_per_system(rows)
-        Path(args.out + ".json").write_text(json.dumps(
-            {"team_mode": args.team_mode, "search": args.search, "repeat": runs,
-             "models": models, "model_failures": FAILURES, "rows": rows},
-            ensure_ascii=False, indent=2), encoding="utf-8")
-        Path(args.out + ".md").write_text(
-            f"<!-- модели: {', '.join(models)}; супервизор команды: {args.team_mode}; "
-            f"поиск: {args.search}; прогонов: {runs_line(runs)}; аварий модели: {len(FAILURES)} -->\n"
-            + table(rows) + "\n",
-            encoding="utf-8")
+    meta = {"team_mode": args.team_mode, "search": args.search, "model_failures": FAILURES}
 
     rows = [old[n] for n in sorted(old) if n not in wanted]   # вне --questions
     for n, spec in enumerate(QUESTIONS, 1):
@@ -409,7 +463,7 @@ def main() -> None:
         row["verdict"] = (verdict(row["summary"]["single"], row["summary"]["team"])
                           if row["single"] and row["team"] else "")
         rows.append(row)
-        save(rows)
+        write(args.out, meta, rows)      # после каждого вопроса: прогон видно и после обрыва
         print(f"вопрос {n}: один агент {len(row['single'])}, команда {len(row['team'])} прогонов",
               file=sys.stderr)
 
