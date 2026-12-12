@@ -808,6 +808,10 @@ def test_ask_counts_calls_and_tokens(monkeypatch):
     assert (snap["calls"], snap["prompt_tokens"], snap["completion_tokens"]) == (2, 200, 40)
     assert snap["by_role"]["writer"] == {"calls": 1, "prompt": 100, "completion": 20}
     assert snap["models"] == ["stub-model"]
+    # в итогах — сами запросы: system и user каждого вызова
+    assert [(r["role"], r["system"], r["user"]) for r in snap["requests"]] == [
+        ("writer", ma.WRITER_PROMPT, "задача"),
+        ("researcher", ma.RESEARCHER_NOTES, "задача")]
 
 
 def test_ask_requires_selected_backend(monkeypatch):

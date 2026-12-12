@@ -176,13 +176,16 @@ class Usage:
         with self._lock:
             self.calls = []
 
-    def add(self, role: str, model: str, prompt: int, completion: int) -> None:
+    def add(self, role: str, model: str, prompt: int, completion: int,
+            system: str = "", user: str = "") -> None:
         with self._lock:
             self.calls.append({"role": role, "model": model,
-                               "prompt": prompt, "completion": completion})
+                               "prompt": prompt, "completion": completion,
+                               "system": system, "user": user})
 
     def snapshot(self) -> dict:
-        """Итоги: число вызовов, сумма prompt/completion-токенов, разбивка по ролям."""
+        """Итоги: число вызовов, сумма prompt/completion-токенов, разбивка по
+        ролям и сами запросы (system/user каждого вызова — для логов)."""
         with self._lock:
             calls = list(self.calls)
         by_role: dict[str, dict] = {}
@@ -195,7 +198,11 @@ class Usage:
                 "prompt_tokens": sum(c["prompt"] for c in calls),
                 "completion_tokens": sum(c["completion"] for c in calls),
                 "by_role": by_role,
-                "models": sorted({c["model"] for c in calls})}
+                "models": sorted({c["model"] for c in calls}),
+                "requests": [{"role": c["role"], "model": c["model"],
+                              "prompt": c["prompt"], "completion": c["completion"],
+                              "system": c["system"], "user": c["user"]}
+                             for c in calls]}
 
 
 USAGE = Usage()
@@ -223,7 +230,7 @@ def ask(system: str, user: str) -> str:
     prompt_tok = getattr(usage, "prompt_tokens", None) or 0
     completion_tok = getattr(usage, "completion_tokens", None) or 0
     USAGE.add(role, getattr(response, "model", None) or "?",
-              prompt_tok, completion_tok)
+              prompt_tok, completion_tok, system=system, user=user)
     if VERBOSE:
         print(f"[{role}] in={prompt_tok} out={completion_tok} "
               f"model={getattr(response, 'model', '?')}")

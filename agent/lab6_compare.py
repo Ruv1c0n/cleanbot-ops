@@ -120,7 +120,11 @@ def run_single(question: str) -> dict:
         usage = response.usage
         calls.append({"prompt": getattr(usage, "prompt_tokens", None) or 0,
                       "completion": getattr(usage, "completion_tokens", None) or 0,
-                      "model": getattr(response, "model", None) or "?"})
+                      "model": getattr(response, "model", None) or "?",
+                      # сам запрос: копия сообщений (список дальше мутируется
+                      # циклом агента) + имена инструментов из tools
+                      "messages": [dict(m) for m in kwargs.get("messages", [])],
+                      "tools": [t["function"]["name"] for t in kwargs.get("tools") or []]})
         return response
 
     agent_mcp.chat = counting_chat
@@ -142,7 +146,11 @@ def run_single(question: str) -> dict:
                       "by_role": {"agent": {"calls": len(calls),
                                             "prompt": sum(c["prompt"] for c in calls),
                                             "completion": sum(c["completion"] for c in calls)}},
-                      "models": sorted({c["model"] for c in calls})}}
+                      "models": sorted({c["model"] for c in calls}),
+                      # сами запросы: сообщения каждого вызова (растущая история)
+                      "requests": [{"prompt": c["prompt"], "completion": c["completion"],
+                                    "model": c["model"], "messages": c["messages"],
+                                    "tools": c["tools"]} for c in calls]}}
 
 
 async def single_agent(question: str) -> str:

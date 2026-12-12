@@ -243,6 +243,14 @@ def test_run_single_refuses_only_writing_tools(ws, monkeypatch):
     assert result["answer"] == "Щётка заклинена [alpha.md]"
     assert (result["usage"]["calls"], result["usage"]["prompt_tokens"],
             result["usage"]["completion_tokens"]) == (3, 300, 60)
+    # в usage — сами запросы: сообщения каждого вызова (растущая история) и
+    # имена инструментов; system не дублируется, история растёт на ход
+    reqs = result["usage"]["requests"]
+    assert [len(r["messages"]) for r in reqs] == [2, 4, 6]
+    assert reqs[0]["messages"][0]["role"] == "system"
+    assert reqs[0]["messages"][1]["content"] == "Что делать при BRUSH_JAMMED?"
+    assert reqs[1]["messages"][-1]["role"] == "tool"
+    assert reqs[0]["tools"] == ["search_docs", "add_note"]
     # модель увидела: поиск дошёл до сервера, запись — отказ
     assert server.calls[0] == ("search_docs", {"query": "BRUSH_JAMMED", "limit": 3})
     assert "заклинивание щётки" in seen[1][0]
