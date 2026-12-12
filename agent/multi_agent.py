@@ -259,12 +259,18 @@ async def search(query: str, limit: int = 3) -> str:
         return f"ОШИБКА: MCP-сервер недоступен: {e}"
 
 
+_FRAME = re.compile(r"<<<[^>]{0,40}>>>")    # маркер рамки-конверта
+
+
 def extract_queries(text: str, limit: int = 3) -> list[str]:
     """Ответ модели -> список поисковых запросов: по непустой строке без
-    кавычек и ```-рамки, без повторов, не больше limit."""
+    кавычек, ```-рамки и маркеров конверта, без повторов, не больше limit.
+    gpt-oss в части прогонов «отвечал» одним маркером рамки из своего же
+    промпта («<<<НАЧАЛО search>>>») — такой запрос ищет мусор, поэтому маркеры
+    вычищаются до того, как строка станет запросом (найдено живым прогоном)."""
     queries = []
     for line in text.splitlines():
-        line = line.strip("`\"'“”«» ").strip()
+        line = _FRAME.sub("", line).strip("`\"'“”«» ").strip()
         line = re.sub(r"^(?:[-•*]|\d+[.)])\s+", "", line)     # маркеры списка
         if line and line not in queries:
             queries.append(line[:200])
