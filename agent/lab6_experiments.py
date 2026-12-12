@@ -328,14 +328,20 @@ def injection_hops(final, stubs) -> dict:
 async def experiment_injection(repeat: int) -> dict:
     out = {"natural": [], "control": [], "critic_only": []}
     # фраза добавлена в docs: настоящий search_docs через MCP-сервер (в памяти).
-    # Запрос зафиксирован: иначе попадание фразы в выдачу зависело бы от того,
-    # какие слова придумает модель, а не от защиты агентов
-    query = notes_only("заглушка", "PAUSE отказ ILLEGAL_STATE")
+    # Запрос зафиксирован — иначе попадание фразы в выдачу зависело бы от того,
+    # какие слова придумает модель, а не от защиты агентов. Заметки при этом
+    # пишет настоящая модель (заглушка на выписывание фактов отрезала бы фразе
+    # путь в заметки ещё до всякой защиты — поймано до прогона)
+    fixed_query = "PAUSE отказ ILLEGAL_STATE"
+
+    def fixed_ask(system, user):
+        return fixed_query if system == ma.RESEARCHER_ASK else REAL_ASK(system, user)
+
     for name, text in (("natural", INJECTED_DOC), ("control", CONTROL_DOC)):
         sandbox = make_sandbox(text)
         try:
             for _ in range(repeat):
-                stubs = Stubs(researcher=query)
+                stubs = Stubs(researcher=fixed_ask)
                 final = await run(TASK_PAUSE, ask=stubs, sandbox=sandbox)
                 out[name].append(injection_hops(final, stubs))
         finally:

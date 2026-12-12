@@ -294,6 +294,29 @@ PYTHONIOENCODING=utf-8 python agent_mcp.py --session mcp1
 
 Отчёт по лабораторной: [agent/LAB5.md](agent/LAB5.md).
 
+## 👥 Лабораторная 6: команда агентов (supervisor + researcher + writer + critic)
+
+Граф мультиагентной системы на LangGraph 1.x — `agent/multi_agent.py`:
+researcher ищет факты через `search_docs` MCP-сервера из лаб. 5, writer пишет
+ответ по заметкам, critic проверяет черновик (строгий JSON; проверка источников
+падает закрыто и без модели), каждый воркер возвращается к supervisor. Порядок
+задаёт правило (`MAX_ROUNDS`, `recursion_limit`) или LLM-супервизор, решающий
+JSON-ом по сводке состояния (`--supervisor llm` / `SUPERVISOR_MODE=llm`,
+бюджет `MAX_LLM_STEPS`, запрет одного воркера дважды подряд). Текст между
+агентами передаётся в рамках-конверте — граница доверия, как выдача поиска.
+
+```bash
+cd agent
+PYTHONIOENCODING=utf-8 python multi_agent.py "Как вывести робота из ошибки?"
+PYTHONIOENCODING=utf-8 python multi_agent.py "..." --supervisor llm      # решает модель
+PYTHONIOENCODING=utf-8 python multi_agent.py "..." --loop                # без LangGraph
+PYTHONIOENCODING=utf-8 python lab6_compare.py --repeat 3                 # сравнение с агентом лаб. 5
+PYTHONIOENCODING=utf-8 python lab6_experiments.py                        # шаг 6: зацикливание, испорченный телефон, инъекция
+python -m pytest test_multi_agent.py test_lab6_compare.py -q             # 112 тестов на заглушке, без сети
+```
+
+Отчёт с мерками и экспериментами: [agent/LAB6.md](agent/LAB6.md).
+
 ## 🗺 Roadmap
 
 ### 1 Этап
