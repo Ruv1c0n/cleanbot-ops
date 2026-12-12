@@ -1,0 +1,498 @@
+"""Тесты команды агентов (лаб. 6) на заглушке LLM: без сети и без ключа.
+
+Заглушка подменяет multi_agent.ask и отвечает по роли — по началу
+системного промпта. Поиск в большинстве тестов подменён функцией, а в тесте
+«researcher по-настоящему вызывает MCP-сервер» клиент подключается к
+docs_server.mcp в памяти (как в test_docs_server.py): подпроцесса и сети нет.
+"""
+import json
+from types import SimpleNamespace
+
+import pytest
+from langgraph.errors import GraphRecursionError
+from mcp import Client
+
+import agent
+import context
+import docs_server
+import multi_agent as ma
+
+# anyio pytest-плагин предоставляет mark.anyio; цикл — asyncio
+pytestmark = pytest.mark.anyio
+
+
+@pytest.fixture
+def anyio_backend():
+    return "asyncio"
+
+
+class Stub:
+    """Заглушка ask: отвечает по роли. critic — что вернёт critic по порядку
+    (после исчерпания — ok: false); decision — ответ LLM-супервизора, строка
+    или последовательность строк по порядку вызовов."""
+
+    def __init__(self, *, critic=(False, True), decision="не JSON",
+                 query="BRUSH_JAMMED", notes="1. Щётка заклинена [alpha.md]"):
+        self.critic = list(critic)
+        self.critic_raw = None              # сырой ответ critic вместо JSON
+        self.decision = decision
+        self.query = query
+        self.notes_text = notes
+        self.calls = []                     # (role, system, user) по порядку
+
+    def __call__(self, system, user):
+        role = ma.role_of(system)
+        self.calls.append((role, system, user))
+        if role == "researcher":
+            if "поисковый запрос" in system:
+                return self.query
+            return self.notes_text
+        if role == "writer":
+            return "Нужно сделать RESET [alpha.md]."
+        if role == "critic":
+            if self.critic_raw is not None:
+                return self.critic_raw
+            ok = self.critic.pop(0) if self.critic else False
+            return json.dumps({"ok": ok, "comments": "" if ok else "факт без ссылки"})
+        if role == "supervisor":
+            decisions = self.decision if isinstance(self.decision, list) else [self.decision]
+            return decisions.pop(0) if len(decisions) > 1 else decisions[0]
+        raise AssertionError(f"заглушка не знает роль {role!r}")
+
+    def count(self, role):
+        return sum(1 for call in self.calls if call[0] == role)
+
+    def users(self, role):
+        return [user for r, _, user in self.calls if r == role]
+
+
+REAL_SEARCH = ma.search       # настоящий search (tools/call) — до любых подмен
+
+
+@pytest.fixture
+def stub(monkeypatch, fake_search):
+    """Заглушка модели; поиск при ней всегда подменён, чтобы ни один тест
+    случайно не полагался на содержимое настоящего корпуса docs."""
+    s = Stub()
+    monkeypatch.setattr(ma, "ask", s)
+    monkeypatch.setattr(ma, "VERBOSE", False)
+    return s
+
+
+@pytest.fixture(autouse=True)
+def no_server_subprocess(monkeypatch):
+    """Страховка: ни один тест не запускает MCP-сервер подпроцессом (для этого
+    нужны python-окружение и секунды на старт). Настоящий сервер в тестах
+    подключается в памяти — Client(docs_server.mcp) из mcp, а не из ma."""
+
+    def spawn(*args, **kwargs):
+        raise AssertionError("тест запустил бы MCP-сервер подпроцессом: "
+                             "подмените search или _mcp")
+
+    monkeypatch.setattr(ma, "Client", spawn)
+
+
+@pytest.fixture
+def fake_search(monkeypatch):
+    """Заглушка поиска: пишет вызовы, отдаёт один фрагмент в рамке-конверте."""
+    calls = []
+
+    async def fake(query, limit=3):
+        calls.append(query)
+        return context.wrap_docs("1. alpha.md (score=3.0): "
+                                 "Ошибка BRUSH_JAMMED означает заклинивание щётки.")
+    monkeypatch.setattr(ma, "search", fake)
+    return calls
+
+
+@pytest.fixture
+def ws(tmp_path, monkeypatch):
+    """Изолированная песочница для настоящего MCP-сервера (как в test_docs_server)."""
+    docs = tmp_path / "docs"
+    docs.mkdir()
+    (docs / "alpha.md").write_text(
+        "# Альфа\n\nОшибка BRUSH_JAMMED означает заклинивание щётки.\n",
+        encoding="utf-8")
+    (docs / "beta.md").write_text("# Бета\n\nRESET выводит робота из ERROR в IDLE.\n",
+                                  encoding="utf-8")
+    monkeypatch.setattr(context, "WORKSPACE", tmp_path.resolve())
+    return tmp_path
+
+
+def hops(log):
+    """Куда шёл supervisor, по порядку."""
+    return [entry.split(" -> ")[1].split(":")[0] for entry in log
+            if entry.startswith("supervisor")]
+
+
+# ---------- шаг 1: состояние и роли ----------
+
+
+async def test_roles_return_only_changed_fields(stub, fake_search):
+    base = {"task": "q", "log": [], "rounds": 0, "notes": "1. Факт [alpha.md]",
+            "draft": "Черновик [alpha.md]"}
+    assert set(await ma.researcher(base)) == {"notes", "log"}
+    assert set(ma.writer(base)) == {"draft", "review", "log"}
+    assert set(ma.critic(base)) == {"review", "rounds", "log"}
+    assert len((await ma.researcher(base))["log"]) == 1      # узел дописывает строку
+
+
+async def test_researcher_formulates_query_then_extracts_facts(stub, fake_search):
+    out = await ma.researcher({"task": "q", "log": []})
+    assert fake_search == ["BRUSH_JAMMED"]                  # запрос — от модели
+    assert out["notes"] == "1. Щётка заклинена [alpha.md]"  # факты — из фрагментов
+    user = stub.users("researcher")[1]
+    assert user.startswith("Задача: q") and "alpha.md" in user
+    assert "researcher: search_docs('BRUSH_JAMMED')" in out["log"]
+
+
+def test_writer_passes_review_comments_and_resets_review(stub):
+    state = {"task": "q", "log": [], "rounds": 1, "notes": "1. Факт [alpha.md]",
+             "draft": "старый", "review": {"ok": False, "comments": "нет ссылки"}}
+    out = ma.writer(state)
+    assert out["review"] is None       # иначе supervisor не вернёт черновик critic
+    assert out["draft"] == "Нужно сделать RESET [alpha.md]."
+    user = stub.users("writer")[0]
+    assert "нет ссылки" in user and "старый" in user     # замечания и старый черновик
+
+
+def test_critic_counts_rounds_and_keeps_answer(stub):
+    out = ma.critic({"task": "q", "log": [], "rounds": 1, "notes": "n", "draft": "d"})
+    assert out == {"review": {"ok": False, "comments": "факт без ссылки"},
+                   "rounds": 2, "log": ["critic: ok=false — факт без ссылки"]}
+    assert "n" in stub.users("critic")[0] and "d" in stub.users("critic")[0]
+
+
+@pytest.mark.parametrize("raw", ["мусор", "[1, 2]", '{"ok": true', "",
+                                 '{"comments": "ок"}', "```python\nx=1\n```"])
+def test_critic_non_json_is_not_ok_not_crash(stub, raw):
+    stub.critic_raw = raw
+    out = ma.critic({"task": "q", "log": [], "rounds": 0, "notes": "n", "draft": "d"})
+    assert out["review"]["ok"] is False and "JSON" in out["review"]["comments"]
+    assert out["rounds"] == 1                            # раунд всё равно посчитан
+
+
+def test_critic_bad_draft_without_source_is_rejected(stub):
+    """Заведомо плохой черновик (факт без ссылки) — ok: false, даже если модель
+    сказала ok: true: источник проверяет код, а не внимательность модели."""
+    stub.critic = [True]
+    state = {"task": "q", "log": [], "rounds": 0,
+             "notes": "1. RESET выводит из ERROR [beta.md]", "draft": "Нужно сделать RESET."}
+    assert ma.critic(state)["review"] == {
+        "ok": False, "comments": "в черновике нет ни одной ссылки [файл.md]"}
+
+
+def test_critic_rejects_invented_source(stub):
+    stub.critic = [True]
+    state = {"task": "q", "log": [], "rounds": 0,
+             "notes": "1. RESET выводит из ERROR [beta.md]",
+             "draft": "Нужно сделать RESET [alpha.md]."}
+    review = ma.critic(state)["review"]
+    assert review["ok"] is False and "[alpha.md] отсутствует в заметках" in review["comments"]
+
+
+@pytest.mark.parametrize("raw, expected", [
+    ('{"ok": true, "comments": ""}', {"ok": True, "comments": ""}),
+    ('```json\n{"ok": false, "comments": "x"}\n```', {"ok": False, "comments": "x"}),
+    ('Вот ответ: {"ok": true} — конец', {"ok": True}),
+    ('{"ok": "yes"}', {"ok": "yes"}),   # объект есть; тип ok проверяет critic
+    ("мусор", None), ("[1, 2]", None), ("", None), ('{"ok": true', None),
+])
+def test_parse_json_object(raw, expected):
+    assert ma.parse_json_object(raw) == expected
+
+
+@pytest.mark.parametrize("text, query", [
+    ('"BRUSH_JAMMED сброс"\n\nПояснение', "BRUSH_JAMMED сброс"),
+    ("```\nRESET\n```", "RESET"),
+    ("  «ошибка сброс»  ", "ошибка сброс"),
+    ("", ""), ("   \n\n```\n```", ""),
+])
+def test_extract_query(text, query):
+    assert ma.extract_query(text) == query
+
+
+def test_role_is_read_from_prompt_head():
+    assert ma.role_of(ma.CRITIC_PROMPT) == "critic"
+    assert ma.role_of(ma.SUPERVISOR_PROMPT) == "supervisor"
+    assert ma.role_of("Ты writer. Пиши.") == "writer"
+    assert ma.role_of("просто текст") == "?"
+
+
+# ---------- шаг 2: supervisor-правило, граф ----------
+
+
+async def test_stub_trace_rule(stub, fake_search):
+    final = await ma.run_graph("Что делать при BRUSH_JAMMED?")
+    assert hops(final["log"]) == ["researcher", "writer", "critic", "writer", "critic", ma.END]
+    assert final["rounds"] == 2 and final["review"] == {"ok": True, "comments": ""}
+    assert (stub.count("researcher"), stub.count("writer"), stub.count("critic")) == (2, 2, 2)
+    assert ma.USAGE.calls == []             # ни одного настоящего вызова модели
+
+
+async def test_trace_shortens_when_critic_ok_first_time(stub, fake_search):
+    stub.critic = [True]
+    final = await ma.run_graph("вопрос")
+    assert hops(final["log"]) == ["researcher", "writer", "critic", ma.END]
+    assert final["rounds"] == 1 and stub.count("writer") == 1
+
+
+async def test_recursion_limit_stops_never_satisfied_critic(stub, fake_search, monkeypatch):
+    """Critic вечно недоволен, MAX_ROUNDS убран: граф останавливает только
+    recursion_limit — исключением, а не ответом."""
+    stub.critic = []                                # после исчерпания — всегда False
+    monkeypatch.setattr(ma, "MAX_ROUNDS", None)
+    with pytest.raises(GraphRecursionError):
+        await ma.run_graph("вопрос", recursion_limit=12)
+    assert (stub.count("writer"), stub.count("critic")) == (3, 2)   # 12 шагов
+
+
+async def test_recursion_limit_is_always_passed(stub, monkeypatch):
+    seen = {}
+
+    class FakeGraph:
+        async def ainvoke(self, state, config):
+            seen.update(config)
+            return state
+
+    monkeypatch.setattr(ma, "build_graph", lambda mode="rule": FakeGraph())
+    await ma.run_graph("вопрос")
+    assert seen == {"recursion_limit": ma.RECURSION_LIMIT}   # не дефолтные 10 007
+
+
+def test_mermaid_shows_supervisor_edges():
+    for mode in ("rule", "llm"):
+        mermaid = ma.build_graph(mode).get_graph().draw_mermaid()
+        for target in ("researcher", "writer", "critic", "__end__"):
+            assert f"supervisor -.-> {target};" in mermaid
+
+
+def test_worker_edges_return_to_supervisor():
+    mermaid = ma.build_graph().get_graph().draw_mermaid()
+    for worker in ("researcher", "writer", "critic"):
+        assert f"{worker} --> supervisor;" in mermaid
+
+
+async def test_run_team_opens_server_once_and_closes(monkeypatch, stub, fake_search):
+    """Сервер запускается один раз на прогон и клиент закрывается, даже если
+    граф упал."""
+    events = []
+
+    class FakeClient:
+        def __init__(self, params):
+            events.append(("start", params))
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            events.append(("stop", exc[0]))
+
+    monkeypatch.setattr(ma, "Client", FakeClient)
+    await ma.run_team("вопрос")
+    assert [e[0] for e in events] == ["start", "stop"] and ma._mcp is None
+    stub.critic = []
+    monkeypatch.setattr(ma, "MAX_ROUNDS", None)
+    with pytest.raises(GraphRecursionError):
+        await ma.run_team("вопрос", recursion_limit=12)
+    assert events[-1] == ("stop", GraphRecursionError) and ma._mcp is None
+
+
+# ---------- шаг 3: researcher через MCP ----------
+
+
+async def test_researcher_calls_real_mcp_server(ws, stub, monkeypatch):
+    """Заглушка подменяет только модель: researcher по-настоящему вызывает
+    инструмент search_docs MCP-сервера лаб. 5 (клиент в памяти)."""
+    async with Client(docs_server.mcp) as mcp:
+        monkeypatch.setattr(ma, "search", REAL_SEARCH)   # настоящий tools/call
+        monkeypatch.setattr(ma, "_mcp", mcp)
+        final = await ma.run_graph("Что такое BRUSH_JAMMED?")
+    assert "researcher: search_docs('BRUSH_JAMMED')" in final["log"]
+    fragments = stub.users("researcher")[1]        # второй вызов: выписать факты
+    assert context.ENVELOPE_OPEN in fragments and "alpha.md" in fragments
+    assert "заклинивание щётки" in fragments
+
+
+async def test_search_error_means_no_facts(stub, monkeypatch):
+    async def broken(query, limit=3):
+        return "ОШИБКА: query не может быть пустым"
+
+    monkeypatch.setattr(ma, "search", broken)
+    final = await ma.run_graph("вопрос")
+    assert final["notes"].startswith(ma.NOT_FOUND)
+    assert stub.count("researcher") == 1           # выписывать факты не из чего
+    assert ma.NOT_FOUND in stub.users("writer")[0]  # writer честно скажет «не найдено»
+
+
+async def test_search_nothing_found(stub, monkeypatch):
+    async def empty(query, limit=3):
+        return "По запросу 'запрос' ничего не найдено."
+
+    monkeypatch.setattr(ma, "search", empty)
+    final = await ma.run_graph("вопрос")
+    assert final["notes"].startswith(ma.NOT_FOUND)
+    assert stub.count("researcher") == 1
+
+
+async def test_unavailable_server_is_error_string(monkeypatch):
+    class BrokenClient:
+        def __init__(self, *args, **kwargs):
+            raise OSError("python not found")
+
+    monkeypatch.setattr(ma, "Client", BrokenClient)
+    assert (await ma.search("x")).startswith("ОШИБКА: MCP-сервер недоступен")
+
+
+async def test_researcher_appends_notes_on_second_visit(stub, fake_search):
+    """Повторный заход researcher (его возвращает LLM-супервизор) дополняет
+    заметки, а не затирает."""
+    state = {"task": "q", "log": [], "notes": "1. Щётка заклинена [alpha.md]"}
+    out = await ma.researcher(state)
+    assert out["notes"] == "1. Щётка заклинена [alpha.md]"   # дубликат не добавлен
+    assert "Уже найдено" in stub.users("researcher")[0]
+
+
+# ---------- шаг 4: LLM-супервизор ----------
+
+
+async def test_llm_supervisor_garbage_json_falls_back_to_rule(stub):
+    final = await ma.run_graph("вопрос", mode="llm")
+    assert hops(final["log"]) == ["researcher", "writer", "critic", "writer", "critic", ma.END]
+    assert "по правилу: ответ не JSON" in final["log"][0]
+    # каждый визит к супервизору стоил ровно один вызов модели — и не больше
+    assert stub.count("supervisor") == len(hops(final["log"])) == final["llm_steps"]
+
+
+async def test_llm_supervisor_follows_valid_decisions(stub, fake_search):
+    stub.critic = [True]
+    stub.decision = [json.dumps({"next": n, "why": w}) for n, w in
+                     [("researcher", "ищем факты"), ("writer", "заметки есть"),
+                      ("critic", "проверить"), ("FINISH", "черновик принят")]]
+    final = await ma.run_graph("вопрос", mode="llm")
+    assert hops(final["log"]) == ["researcher", "writer", "critic", ma.END]
+    assert "supervisor(LLM) -> writer: заметки есть" in final["log"]
+    assert "supervisor(LLM) -> __end__: черновик принят" in final["log"][-1]
+    assert "по правилу" not in "\n".join(final["log"])
+    assert final["llm_steps"] == 4 and stub.count("supervisor") == 4
+
+
+async def test_llm_supervisor_budget_caps_model_calls(stub, monkeypatch):
+    monkeypatch.setattr(ma, "MAX_LLM_STEPS", 2)
+    final = await ma.run_graph("вопрос", mode="llm")
+    assert stub.count("supervisor") == 2             # модель не спрашивается сверх бюджета
+    assert "бюджет решений LLM исчерпан" in final["log"][-1]
+
+
+async def test_llm_supervisor_bans_same_worker_twice(stub):
+    stub.decision = json.dumps({"next": "researcher", "why": "мало фактов"})
+    final = await ma.run_graph("вопрос", mode="llm")
+    route = hops(final["log"])
+    assert route[0] == "researcher" and route[1] == "writer"   # второй researcher отклонён
+    assert all(a != b for a, b in zip(route, route[1:]))
+    assert "researcher два раза подряд" in final["log"][2]
+
+
+@pytest.mark.parametrize("decision, note", [
+    (json.dumps({"next": "FINISH", "why": "готово"}), "FINISH без черновика"),
+    (json.dumps({"next": "hotel", "why": ""}), "неизвестное имя"),
+    (json.dumps({"next": ["writer"], "why": ""}), "нет имени next"),
+    (json.dumps({"why": "нет поля next"}), "нет имени next"),
+    (json.dumps({"next": "writer", "why": ""}), "writer раньше researcher"),
+    (json.dumps({"next": "critic", "why": ""}), "critic раньше writer"),
+])
+async def test_llm_supervisor_rejects_bad_choices(stub, decision, note):
+    stub.decision = decision
+    final = await ma.run_graph("вопрос", mode="llm")
+    assert note in final["log"][0]                   # причина отказа — в трассе
+    assert hops(final["log"])[0] == "researcher"     # правило: сначала поиск
+
+
+async def test_llm_supervisor_finish_requires_critic(stub):
+    """Модель хочет закончить сразу: без одобрения critic FINISH отклоняется —
+    непроверенный черновик не уходит в ответ."""
+    stub.critic = [True]
+    stub.decision = json.dumps({"next": "FINISH", "why": "готово"})
+    final = await ma.run_graph("вопрос", mode="llm")
+    assert "FINISH без черновика" in final["log"][0]           # до researcher
+    assert "FINISH без черновика" in final["log"][2]           # researcher был, writer нет
+    assert "FINISH до проверки critic" in final["log"][4]      # черновик есть, отзыва нет
+    assert stub.count("critic") == 1 and final["review"]["ok"]
+
+
+async def test_llm_supervisor_finish_rejected_while_critic_unhappy(stub):
+    stub.decision = json.dumps({"next": "FINISH", "why": "готово"})
+    final = await ma.run_graph("вопрос", mode="llm")
+    assert "FINISH при непринятом черновике" in final["log"][6]
+    assert final["rounds"] == 2 and stub.count("writer") == 2
+
+
+async def test_llm_supervisor_still_honours_max_rounds(stub, monkeypatch):
+    """Модель игнорирует лимит раундов (всегда «writer»): после второго
+    отказа critic граф всё равно заканчивается."""
+    monkeypatch.setattr(ma, "MAX_LLM_STEPS", 50)
+    stub.decision = json.dumps({"next": "writer", "why": "ещё раз"})
+    final = await ma.run_graph("вопрос", mode="llm")
+    assert final["rounds"] == 2 and hops(final["log"])[-1] == ma.END
+    assert "исчерпан MAX_ROUNDS" in final["log"][-1]
+
+
+async def test_llm_supervisor_no_round_limit_does_not_crash(stub, fake_search, monkeypatch):
+    """--no-round-limit в режиме LLM: лимит раундов убран, остаётся
+    recursion_limit (раньше сравнение с None падало TypeError)."""
+    stub.critic = []
+    monkeypatch.setattr(ma, "MAX_ROUNDS", None)
+    with pytest.raises(GraphRecursionError):
+        await ma.run_graph("вопрос", mode="llm", recursion_limit=30)
+
+
+# ---------- вариант без LangGraph и счётчик токенов ----------
+
+
+async def test_loop_matches_graph_trace(stub):
+    graph = await ma.run_graph("вопрос")
+    stub.calls.clear()
+    stub.critic = [False, True]          # та же «настроенность» critic, что и в графе
+    loop = await ma.run_loop("вопрос")
+    assert loop["log"] == graph["log"] and loop["draft"] == graph["draft"]
+
+
+async def test_loop_step_limit(stub, fake_search, monkeypatch):
+    stub.critic = []
+    monkeypatch.setattr(ma, "MAX_ROUNDS", None)
+    with pytest.raises(RuntimeError, match="лимит шагов"):
+        await ma.run_loop("вопрос", max_steps=12)
+
+
+async def test_loop_llm_mode_matches_graph(stub):
+    graph = await ma.run_graph("вопрос", mode="llm")
+    stub.calls.clear()
+    stub.critic = [False, True]
+    loop = await ma.run_loop("вопрос", mode="llm")
+    assert loop["log"] == graph["log"]
+
+
+def test_ask_counts_calls_and_tokens(monkeypatch):
+    def fake_chat(**kwargs):
+        assert [m["role"] for m in kwargs["messages"]] == ["system", "user"]
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(content="ответ"))],
+            usage=SimpleNamespace(prompt_tokens=100, completion_tokens=20),
+            model="stub-model")
+
+    monkeypatch.setattr(agent, "client", object())
+    monkeypatch.setattr(agent, "chat", fake_chat)
+    monkeypatch.setattr(ma, "VERBOSE", False)
+    ma.USAGE.reset()
+    assert ma.ask(ma.WRITER_PROMPT, "задача") == "ответ"
+    assert ma.ask(ma.RESEARCHER_NOTES, "задача") == "ответ"
+    snap = ma.USAGE.snapshot()
+    assert (snap["calls"], snap["prompt_tokens"], snap["completion_tokens"]) == (2, 200, 40)
+    assert snap["by_role"]["writer"] == {"calls": 1, "prompt": 100, "completion": 20}
+    assert snap["models"] == ["stub-model"]
+
+
+def test_ask_requires_selected_backend(monkeypatch):
+    monkeypatch.setattr(agent, "client", None)
+    with pytest.raises(RuntimeError, match="select_backend"):
+        ma.ask(ma.WRITER_PROMPT, "задача")
