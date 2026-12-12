@@ -1,12 +1,17 @@
 [модель: gpt-oss:latest @ http://127.0.0.1:11434/v1]
-[MCP] tools/list: 3 инструментов: search_docs, read_doc, add_note
-[шаг 0: model=gpt-oss:latest оценка=621 in=610 out=54 finish=tool_calls]
+[MCP] tools/list: 4 инструментов: search_docs, read_doc, add_note, search_docs_semantic
+[шаг 0: model=gpt-oss:latest оценка=780 in=736 out=67 finish=tool_calls, инструментов=1]
 [MCP] tools/call search_docs isError=False
-🔧 search_docs({"limit":5,"query":"ILLEGAL_STATE"}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>
-1. commands.md (score=1.4): Команда, недопустимая в текущем состоянии, отклоняется с кодом `ILLEGAL_STATE`.
+🔧 search_docs({"limit":1,"query":"ILLEGAL_STATE"}) -> [169 симв.] <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>·1. commands.md (score=1.4): Команда, недопустимая в текущем состоянии, отклоняется с кодом `ILLEGAL_STATE`.·<<<КОНЕЦ ДОКУМЕНТОВ>>>
+[шаг 1: model=gpt-oss:latest оценка=888 in=835 out=100 finish=tool_calls, инструментов=1]
+[MCP] tools/call search_docs isError=False
+🔧 search_docs({"limit":1,"query":"RESET"}) -> [207 симв.] <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>·1. commands.md (score=2.8): `RESET` работает только из состояния `ERROR`: он возвращает робота в·`IDLE`. Из других состояний `RESET` отклоняется.·<<<КОНЕЦ ДОКУМЕ
+[шаг 2: model=gpt-oss:latest оценка=1004 in=940 out=234 finish=stop]
+🤖 Ошибка **ILLEGAL_STATE** означает, что вы отправили команду, которую робот не может выполнить в текущем состоянии.  
+Это код из `commands.md` – «Команда, недопустимая в текущем состоянии, отклоняется с кодом `ILLEGAL_STATE`» [commands.md].
 
-2. commands.md (score=1.4): ```json
-{ "accepted": fa
-[шаг 1: model=gpt-oss:latest оценка=909 in=921 out=143 finish=stop]
-🤖 Ошибка **ILLEGAL_STATE** означает, что команда недопустима в текущем состоянии робота.  
-Она возникает, когда вы пытаетесь выполнить действие, которое не разрешено в текущем состоянии автомата состояний (например, отправить команду «CLEAN» в состоянии «CHARGING»). В ответе сервер возвращает `{"accepted": false, "reason": "ILLEGAL_STATE"}`.  [commands.md]
+**Что делать:**
+1. Проверьте текущее состояние робота (например, `IDLE`, `RUNNING`, `ERROR` и т.д.).
+2. Убедитесь, что команда соответствует этому состоянию.  
+   - Если робот находится в состоянии `ERROR`, можно использовать команду `RESET`, чтобы вернуть его в `IDLE` (см. `commands.md`: `RESET` работает только из `ERROR`).
+3. После корректного перехода в подходящее состояние повторите команду.

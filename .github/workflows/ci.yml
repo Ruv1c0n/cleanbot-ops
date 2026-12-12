@@ -24,7 +24,7 @@ jobs:
         run: ./gradlew :simulator:test :app:testDebugUnitTest :app:assembleDebug --console=plain
 
   agent:
-    name: pytest — agent context logic
+    name: pytest — agent context, docs MCP server, multi-agent team
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -38,4 +38,4 @@ jobs:
         run: pip install -r agent/requirements.txt
       - name: Tests
         working-directory: agent
-        run: python -m pytest test_agent.py test_docs_server.py -q
+        run: python -m pytest test_agent.py test_docs_server.py test_multi_agent.py test_lab6_compare.py -q
