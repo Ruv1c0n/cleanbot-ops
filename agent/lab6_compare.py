@@ -10,9 +10,11 @@ MCP-сервера, лимит MAX_STEPS). Команда — multi_agent.run_te
 Запуск (из папки agent/):
     python lab6_compare.py                 # 5 вопросов, по одному прогону на систему
     python lab6_compare.py --repeat 3      # по 3 прогона: модель случайна, среднее устойчивее
-    python lab6_compare.py --questions 1,3 --only team
+    python lab6_compare.py --questions 1,3 --only team     # дозапуск в тот же файл
+    python lab6_compare.py --merge a.json b.json --out variants   # общая таблица вариантов
 Результат: log_lab6_compare.json (все ответы, трассы, числа) и таблица
-формата из методички — log_lab6_compare.md.
+формата из методички — log_lab6_compare.md. --only и --questions не стирают
+остальное: в файле остаются системы и вопросы от прошлого запуска.
 """
 from __future__ import annotations
 
@@ -21,7 +23,6 @@ import contextlib
 import io
 import json
 import re
-import statistics
 import sys
 import time
 from functools import partial
@@ -72,7 +73,7 @@ SESSION = "lab6-compare"          # id сессии одного агента (�
 def score(answer: str, spec: dict) -> dict:
     """Ответ по рубрике: названные факты, файлы-источники из числа нужных и
     ссылки на файлы, которых нет в docs (выдуманные источники)."""
-    low = answer.lower()
+    low = ma.normalize(answer).lower()
     known = [p.name for p in docs_dir().glob("*.md")]
     cited = {name for name in known if name in low}
     return {"facts": sum(1 for pattern in spec["facts"] if re.search(pattern, low)),
@@ -86,9 +87,12 @@ def score(answer: str, spec: dict) -> dict:
 
 def run_single(question: str) -> dict:
     """Один агент: ровно его цикл run_agent_mcp на свежей истории. Вызовы
-    модели считает обёртка над agent_mcp.chat; сессия не пишется."""
+    модели считает обёртка над agent_mcp.chat; сессия не пишется, пишущий
+    инструмент add_note получают отказ без вопроса оператору (иначе прогон
+    молча ждал бы ввода)."""
     calls = []
     real_chat, real_save = agent_mcp.chat, agent_mcp.save_session
+    real_confirm = agent_mcp.confirm_write
 
     def counting_chat(**kwargs):
         response = real_chat(**kwargs)
@@ -98,7 +102,10 @@ def run_single(question: str) -> dict:
                       "model": getattr(response, "model", None) or "?"})
         return response
 
-    agent_mcp.chat, agent_mcp.save_session = counting_chat, (lambda *a, **k: None)
+    agent_mcp.chat = counting_chat
+    agent_mcp.save_session = lambda *a, **k: None
+    agent_mcp.confirm_write = (
+        lambda name, args: "ОТКАЗ: сравнительный прогон без оператора — запись запрещена")
 
     async def go():
         async with Client(SERVER) as mcp:
@@ -114,6 +121,7 @@ def run_single(question: str) -> dict:
             answer = anyio.run(go)
     finally:
         agent_mcp.chat, agent_mcp.save_session = real_chat, real_save
+        agent_mcp.confirm_write = real_confirm
     return {"answer": answer, "console": console.getvalue(),
             "seconds": round(time.time() - started, 1),
             "usage": {"calls": len(calls),
@@ -127,9 +135,11 @@ def run_single(question: str) -> dict:
 
 # ---------- команда (лаб. 6) ----------
 
-def run_team(question: str, mode: str) -> dict:
-    console, started = io.StringIO(), time.time()
+def run_team(question: str, mode: str, search: str = "single") -> dict:
     verbose, ma.VERBOSE = ma.VERBOSE, False
+    ma.WORKERS["researcher"] = (ma.researcher_parallel if search == "parallel"
+                                else ma.researcher)
+    console, started = io.StringIO(), time.time()
     try:
         with contextlib.redirect_stdout(console):
             final = anyio.run(partial(ma.run_team, question, mode=mode))
@@ -156,6 +166,7 @@ def summarize(runs: list[dict]) -> dict:
             "completion": mean([r["usage"]["completion_tokens"] for r in runs]),
             "seconds": mean([r["seconds"] for r in runs]),
             "facts": mean([r["score"]["facts"] for r in runs]),
+            "facts_total": runs[0]["score"]["facts_total"],
             "files": mean([len(r["score"]["files_wanted"]) for r in runs])}
 
 
@@ -202,32 +213,152 @@ def table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def label(meta: dict) -> str:
+    search = "1 запрос" if meta["search"] == "single" else "2–3 запроса"
+    supervisor = "правило" if meta["team_mode"] == "rule" else "LLM"
+    return f"{supervisor} / {search}"
+
+
+def cell(summary: dict, runs: list[dict]) -> str:
+    """Клетка сводной таблицы: вызовы, токены, факты рубрики, файлы-источники,
+    сколько прогонов закончились неодобренным черновиком (для команды)."""
+    unapproved = sum(1 for r in runs if r.get("state", {}).get("review", {}).get("ok") is False)
+    tail = f"; не одобрано {unapproved}/{len(runs)}" if unapproved else ""
+    return (f"{fmt(summary['calls'])} выз. / {fmt(summary['prompt'] + summary['completion'])} ток.; "
+            f"факты {fmt(summary['facts'])}/{summary['facts_total']}; "
+            f"файлы {fmt(summary['files'])}{tail}")
+
+
+def wide_table(sources: list[dict]) -> str:
+    """Сводная таблица вариантов команды: один агент и каждая конфигурация
+    (supervisor × поиск) на одних и тех же вопросах."""
+    single = {row["n"]: row for row in sources[0]["rows"] if row["single"]}
+    variants = [(label(s), {row["n"]: row for row in s["rows"] if row["team"]})
+                for s in sources]
+    lines = ["| N | Вопрос | 1 агент (лаб. 5) | "
+             + " | ".join(f"команда: {lab}" for lab, _ in variants) + " |",
+             "|---|---|---|" + "---|" * len(variants)]
+    totals = [[0, 0, 0.0, 0.0] for _ in range(len(variants) + 1)]   # вызовы, токены, факты, файлы
+    for n, spec in enumerate(QUESTIONS, 1):
+        cells, k = [], 0
+        row = single.get(n)
+        if row:
+            s = row["summary"]["single"]
+            cells.append(cell(s, row["single"]))
+            totals[0] = [totals[0][0] + s["calls"], totals[0][1] + s["prompt"] + s["completion"],
+                         totals[0][2] + s["facts"], totals[0][3] + s["files"]]
+        else:
+            cells.append("—")
+        for lab, rows in variants:
+            k += 1
+            row = rows.get(n)
+            if row:
+                s = row["summary"]["team"]
+                cells.append(cell(s, row["team"]))
+                totals[k] = [totals[k][0] + s["calls"], totals[k][1] + s["prompt"] + s["completion"],
+                             totals[k][2] + s["facts"], totals[k][3] + s["files"]]
+            else:
+                cells.append("—")
+        lines.append(f"| {n} | {spec['q']} | " + " | ".join(cells) + " |")
+    lines.append("| | **Итого** (вызовы / токены; сумма фактов и файлов по вопросам) | "
+                 + " | ".join(f"**{fmt(t[0])} / {fmt(t[1])}**; {fmt(t[2])}; {fmt(t[3])}"
+                             for t in totals) + " |")
+    return "\n".join(lines)
+
+
+def runs_per_system(rows: list[dict]) -> dict[str, list[int]]:
+    """Сколько прогонов у каждой системы в вопросах, где она есть (после
+    --only у одного агента и команды прогонов может быть поровну)."""
+    return {side: sorted({len(row[side]) for row in rows if row[side]})
+            for side in ("single", "team")}
+
+
+def runs_line(runs: dict[str, list[int]]) -> str:
+    return f"1 агент ×{', '.join(map(str, runs['single'])) or 0}, " \
+           f"команда ×{', '.join(map(str, runs['team'])) or 0}"
+
+
+def load_previous(path: Path, team_mode: str, search: str) -> dict[int, dict]:
+    """Прошлые результаты того же файла и той же конфигурации команды (номер
+    вопроса -> строка): после --only / --questions в таблице остаются системы
+    и вопросы, которые сейчас не прогонялись. Файл другой конфигурации не
+    подходит — он будет перезаписан."""
+    if not path.exists():
+        return {}
+    data = json.loads(path.read_text(encoding="utf-8"))
+    same = (data.get("team_mode"), data.get("search")) == (team_mode, search)
+    if not same:
+        print(f"{path.name}: там команда «{data.get('team_mode')} / {data.get('search')}», "
+              f"а не «{team_mode} / {search}» — файл перезаписывается", file=sys.stderr)
+        return {}
+    return {row["n"]: row for row in data["rows"]}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Один агент (лаб. 5) против команды (лаб. 6)")
+    parser.add_argument("--merge", nargs="+", metavar="JSON",
+                        help="без прогонов: собрать сводную таблицу вариантов из файлов "
+                             "результатов (без --merge — обычный прогон)")
     parser.add_argument("--repeat", type=int, default=1, help="прогонов на систему на вопрос")
-    parser.add_argument("--questions", default="1,2,3,4,5", help="номера вопросов через запятую")
+    parser.add_argument("--questions", default="1,2,3,4,5",
+                        help="номера вопросов через запятую (остальные остаются от прошлого "
+                             "запуска в тот же файл)")
     parser.add_argument("--only", choices=("single", "team"), default=None,
-                        help="прогнать только одну систему (для дозапуска таблицы)")
+                        help="прогнать только одну систему: результаты другой остаются "
+                             "от прошлого запуска в тот же файл")
     parser.add_argument("--team-mode", choices=("rule", "llm"), default="rule",
                         help="супервизор команды")
+    parser.add_argument("--search", choices=("single", "parallel"), default="single",
+                        help="поиск researcher команды: один запрос или 2–3 "
+                             "подзапроса параллельно (бонус)")
     parser.add_argument("--out", default="log_lab6_compare",
                         help="имя файлов результата без расширения (.json и .md)")
     args = parser.parse_args()
+    if args.merge:
+        sources = [json.loads(Path(path).read_text(encoding="utf-8")) for path in args.merge]
+        Path(args.out + ".md").write_text(
+            f"<!-- модели: {', '.join(sorted({m for s in sources for m in s['models']}))}; "
+            f"прогонов: {runs_line(sources[0]['repeat'])} -->\n"
+            + wide_table(sources) + "\n", encoding="utf-8")
+        return
 
     agent.select_backend()
     wanted = {int(n) for n in args.questions.split(",")}
-    rows = []
+    old = load_previous(Path(args.out + ".json"), args.team_mode, args.search)
+
+    def save(rows: list[dict]) -> None:
+        """Перезаписывает результаты после каждого вопроса: долгий прогон видно
+        и в процессе, и после обрыва."""
+        models = sorted({m for row in rows for side in ("single", "team")
+                         for run in row[side] for m in run["usage"]["models"]})
+        runs = runs_per_system(rows)
+        Path(args.out + ".json").write_text(json.dumps(
+            {"team_mode": args.team_mode, "search": args.search, "repeat": runs,
+             "models": models, "rows": rows},
+            ensure_ascii=False, indent=2), encoding="utf-8")
+        Path(args.out + ".md").write_text(
+            f"<!-- модели: {', '.join(models)}; супервизор команды: {args.team_mode}; "
+            f"поиск: {args.search}; прогонов: {runs_line(runs)} -->\n"
+            + table(rows) + "\n",
+            encoding="utf-8")
+
+    rows = [old[n] for n in sorted(old) if n not in wanted]   # вне --questions
     for n, spec in enumerate(QUESTIONS, 1):
         if n not in wanted:
             continue
-        row = {"n": n, **spec, "single": [], "team": []}
+        previous = old.get(n, {})
+        # систему, которую не прогоняем (--only), оставляем от прошлого запуска;
+        # прогоняемую заменяем новыми прогонами
+        row = {"n": n, **spec,
+               "single": previous.get("single", []) if args.only == "team" else [],
+               "team": previous.get("team", []) if args.only == "single" else []}
         for _ in range(args.repeat):
             if args.only != "team":
                 run = run_single(spec["q"])
                 run["score"] = score(run["answer"], spec)
                 row["single"].append(run)
             if args.only != "single":
-                run = run_team(spec["q"], args.team_mode)
+                run = run_team(spec["q"], args.team_mode, args.search)
                 run["score"] = score(run["answer"], spec)
                 row["team"].append(run)
         row["summary"] = {"single": summarize(row["single"]) if row["single"] else None,
@@ -235,18 +366,9 @@ def main() -> None:
         row["verdict"] = (verdict(row["summary"]["single"], row["summary"]["team"])
                           if row["single"] and row["team"] else "")
         rows.append(row)
+        save(rows)
         print(f"вопрос {n}: один агент {len(row['single'])}, команда {len(row['team'])} прогонов",
               file=sys.stderr)
-
-    models = sorted({m for row in rows for side in ("single", "team")
-                     for run in row[side] for m in run["usage"]["models"]})
-    Path(args.out + ".json").write_text(json.dumps(
-        {"team_mode": args.team_mode, "repeat": args.repeat, "models": models, "rows": rows},
-        ensure_ascii=False, indent=2), encoding="utf-8")
-    Path(args.out + ".md").write_text(
-        f"<!-- модели: {', '.join(models)}; супервизор команды: {args.team_mode}; "
-        f"прогонов на систему: {args.repeat} -->\n" + table(rows) + "\n",
-        encoding="utf-8")
 
 
 if __name__ == "__main__":
