@@ -29,6 +29,7 @@ from functools import partial
 from pathlib import Path
 
 import anyio
+import openai
 from mcp import Client
 
 import agent
@@ -68,6 +69,8 @@ QUESTIONS = [
 ]
 
 SESSION = "lab6-compare"          # id сессии одного агента (история не сохраняется)
+RETRIES = 2                       # повторов прогона после аварии модели
+FAILURES: list[dict] = []         # аварии модели текущего запуска (для отчёта)
 
 
 def score(answer: str, spec: dict) -> dict:
@@ -85,11 +88,22 @@ def score(answer: str, spec: dict) -> dict:
 
 # ---------- один агент (лаб. 5) ----------
 
+def refuse_writes(name, args) -> str | None:
+    """confirm_write для сравнительного прогона: тот же порог, что у
+    настоящего (WRITE_TOOLS), но без input() — прогон не ждёт оператора.
+    Отказ касается только пишущих инструментов: безусловный отказ закрывал
+    агенту и search_docs, один агент оставался без документации (поймано по
+    нулям одного агента в таблице живого прогона)."""
+    if name not in agent_mcp.WRITE_TOOLS:
+        return None
+    return "ОТКАЗ: сравнительный прогон без оператора — запись запрещена"
+
+
 def run_single(question: str) -> dict:
     """Один агент: ровно его цикл run_agent_mcp на свежей истории. Вызовы
     модели считает обёртка над agent_mcp.chat; сессия не пишется, пишущий
-    инструмент add_note получают отказ без вопроса оператору (иначе прогон
-    молча ждал бы ввода)."""
+    инструмент add_note получает отказ без вопроса оператору (иначе прогон
+    молча ждал бы ввода). Читающие инструменты проходят как обычно."""
     calls = []
     real_chat, real_save = agent_mcp.chat, agent_mcp.save_session
     real_confirm = agent_mcp.confirm_write
@@ -104,21 +118,12 @@ def run_single(question: str) -> dict:
 
     agent_mcp.chat = counting_chat
     agent_mcp.save_session = lambda *a, **k: None
-    agent_mcp.confirm_write = (
-        lambda name, args: "ОТКАЗ: сравнительный прогон без оператора — запись запрещена")
-
-    async def go():
-        async with Client(SERVER) as mcp:
-            tools = [to_openai(t) for t in (await mcp.list_tools()).tools]
-            messages = agent.load_session(SESSION, SYSTEM_PROMPT_MCP)
-            messages.append({"role": "user", "content": question})
-            return await agent_mcp.run_agent_mcp(
-                mcp, messages, tools, SESSION, STRATEGY, CONTEXT_BUDGET)
+    agent_mcp.confirm_write = refuse_writes
 
     console, started = io.StringIO(), time.time()
     try:
         with contextlib.redirect_stdout(console):   # трасса шагов — в результат, не в консоль
-            answer = anyio.run(go)
+            answer = anyio.run(single_agent, question)
     finally:
         agent_mcp.chat, agent_mcp.save_session = real_chat, real_save
         agent_mcp.confirm_write = real_confirm
@@ -131,6 +136,16 @@ def run_single(question: str) -> dict:
                                             "prompt": sum(c["prompt"] for c in calls),
                                             "completion": sum(c["completion"] for c in calls)}},
                       "models": sorted({c["model"] for c in calls})}}
+
+
+async def single_agent(question: str) -> str:
+    """Цикл одного агента на свежей истории; инструменты — с MCP-сервера."""
+    async with Client(SERVER) as mcp:
+        tools = [to_openai(t) for t in (await mcp.list_tools()).tools]
+        messages = agent.load_session(SESSION, SYSTEM_PROMPT_MCP)
+        messages.append({"role": "user", "content": question})
+        return await agent_mcp.run_agent_mcp(
+            mcp, messages, tools, SESSION, STRATEGY, CONTEXT_BUDGET)
 
 
 # ---------- команда (лаб. 6) ----------
@@ -294,6 +309,32 @@ def load_previous(path: Path, team_mode: str, search: str) -> dict[int, dict]:
     return {row["n"]: row for row in data["rows"]}
 
 
+def model_failure(exc: BaseException) -> bool:
+    """Авария модели — ответ 5xx или обрыв соединения (openai.APIError): сама
+    или единственная внутри группы исключений, которой её оборачивает anyio.
+    Это не результат системы: локальный сервер изредка отвечает 500 «error
+    parsing tool call», когда модель наговаривает инструмент с лишним текстом
+    (поймано живым прогоном — пакет измерений падал на 5-м вопросе)."""
+    if isinstance(exc, openai.APIError):
+        return True
+    inner = getattr(exc, "exceptions", None)       # ExceptionGroup — без имени типа: 3.10+
+    return bool(inner) and len(inner) == 1 and model_failure(inner[0])
+
+
+def attempt(run, *args) -> dict | None:
+    """Прогон с повторами после аварии модели. None — аварий больше, чем
+    повторов: такой прогон не попадает в таблицу, а пишется в model_failures."""
+    for retry in range(RETRIES + 1):
+        try:
+            return run(*args)
+        except Exception as exc:
+            if not model_failure(exc):
+                raise
+            FAILURES.append({"system": run.__name__, "error": str(exc)[:300], "retry": retry})
+            print(f"  авария модели в {run.__name__}, "
+                  f"{'повтор' if retry < RETRIES else 'прогон пропущен'}", file=sys.stderr)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Один агент (лаб. 5) против команды (лаб. 6)")
     parser.add_argument("--merge", nargs="+", metavar="JSON",
@@ -334,11 +375,11 @@ def main() -> None:
         runs = runs_per_system(rows)
         Path(args.out + ".json").write_text(json.dumps(
             {"team_mode": args.team_mode, "search": args.search, "repeat": runs,
-             "models": models, "rows": rows},
+             "models": models, "model_failures": FAILURES, "rows": rows},
             ensure_ascii=False, indent=2), encoding="utf-8")
         Path(args.out + ".md").write_text(
             f"<!-- модели: {', '.join(models)}; супервизор команды: {args.team_mode}; "
-            f"поиск: {args.search}; прогонов: {runs_line(runs)} -->\n"
+            f"поиск: {args.search}; прогонов: {runs_line(runs)}; аварий модели: {len(FAILURES)} -->\n"
             + table(rows) + "\n",
             encoding="utf-8")
 
@@ -354,13 +395,15 @@ def main() -> None:
                "team": previous.get("team", []) if args.only == "single" else []}
         for _ in range(args.repeat):
             if args.only != "team":
-                run = run_single(spec["q"])
-                run["score"] = score(run["answer"], spec)
-                row["single"].append(run)
+                run = attempt(run_single, spec["q"])
+                if run:
+                    run["score"] = score(run["answer"], spec)
+                    row["single"].append(run)
             if args.only != "single":
-                run = run_team(spec["q"], args.team_mode, args.search)
-                run["score"] = score(run["answer"], spec)
-                row["team"].append(run)
+                run = attempt(run_team, spec["q"], args.team_mode, args.search)
+                if run:
+                    run["score"] = score(run["answer"], spec)
+                    row["team"].append(run)
         row["summary"] = {"single": summarize(row["single"]) if row["single"] else None,
                           "team": summarize(row["team"]) if row["team"] else None}
         row["verdict"] = (verdict(row["summary"]["single"], row["summary"]["team"])
