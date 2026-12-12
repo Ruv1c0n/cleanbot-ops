@@ -14,6 +14,10 @@ agent/requirements.txt — один и тот же venv).
     python agent_mcp.py --session mcp1            # интерактивный диалог
     python agent_mcp.py --session mcp1 --question "Как стереть профиль?"
                                                    # один вопрос (для логов)
+    python agent_mcp.py -q "..." --save run.json  # + подробный лог цикла в JSON:
+                                                  # каждый запрос модели, её
+                                                  # tool_calls с аргументами и
+                                                  # результаты инструментов
 """
 from __future__ import annotations
 
@@ -108,6 +112,20 @@ async def call_tool_safe(mcp: Client, name: str, raw_args: str) -> str:
     return text
 
 
+def save_run_log(path: str, session_id: str, strategy: str, budget: int,
+                 messages: list) -> None:
+    """Подробный лог прогона в JSON: все сообщения цикла — что было отправлено
+    модели, какие tool_calls она вернула (с аргументами) и что ответили
+    инструменты. Дублирует sessions/<id>.json, но под именем пользователя."""
+    try:
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        Path(path).write_text(json.dumps(
+            {"session": session_id, "strategy": strategy, "budget": budget,
+             "messages": messages}, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        print(f"--save: не удалось записать {path}: {e}", file=sys.stderr)
+
+
 async def run_agent_mcp(mcp: Client, messages: list, tools: list,
                         session_id: str, strategy: str, budget: int) -> str:
     """Агентный цикл из лаб. 2, где каждый вызов инструмента идёт через MCP.
@@ -125,8 +143,11 @@ async def run_agent_mcp(mcp: Client, messages: list, tools: list,
         usage = response.usage
         in_tok = usage.prompt_tokens if usage else "?"
         out_tok = usage.completion_tokens if usage else "?"
+        tool_note = (f", инструментов={len(msg.tool_calls)}"
+                     if msg.tool_calls else "")
         print(f"[шаг {step}: model={response.model} оценка={est} "
-              f"in={in_tok} out={out_tok} finish={choice.finish_reason}]")
+              f"in={in_tok} out={out_tok} finish={choice.finish_reason}"
+              f"{tool_note}]")
 
         messages.append(as_dict(msg))
 
@@ -142,7 +163,7 @@ async def run_agent_mcp(mcp: Client, messages: list, tools: list,
             # системный вывод и переписывать заголовок терминала
             print(f"🔧 {call.function.name}"
                   f"({_console_safe(call.function.arguments)})"
-                  f" -> {_console_safe(result)[:200]}")
+                  f" -> [{len(result)} симв.] {_console_safe(result)[:200]}")
             messages.append(
                 {"role": "tool", "tool_call_id": call.id, "content": result})
         save_session(session_id, messages)
@@ -170,6 +191,9 @@ async def async_main(args) -> None:
             answer = await run_agent_mcp(
                 mcp, messages, tools, args.session, args.strategy, args.budget)
             print("🤖", answer)
+            if args.save:
+                save_run_log(args.save, args.session, args.strategy,
+                             args.budget, messages)
             return
 
         while True:                                  # интерактивный диалог
@@ -185,6 +209,9 @@ async def async_main(args) -> None:
             answer = await run_agent_mcp(
                 mcp, messages, tools, args.session, args.strategy, args.budget)
             print("🤖", answer)
+        if args.save:
+            save_run_log(args.save, args.session, args.strategy,
+                         args.budget, messages)
 
 
 def main() -> None:
@@ -199,6 +226,10 @@ def main() -> None:
                         help="бюджет контекста в условных токенах")
     parser.add_argument("-q", "--question", default=None,
                         help="один вопрос (неинтерактивный режим, для логов)")
+    parser.add_argument("--save", default=None,
+                        help="сохранить подробный лог прогона в JSON: запросы "
+                             "модели, её tool_calls с аргументами, результаты "
+                             "инструментов")
     args = parser.parse_args()
     anyio.run(async_main, args)
 

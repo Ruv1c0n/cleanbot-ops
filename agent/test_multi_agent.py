@@ -153,7 +153,8 @@ async def test_researcher_formulates_query_then_extracts_facts(stub, fake_search
     assert out["notes"] == "1. Щётка заклинена [alpha.md]"  # факты — из фрагментов
     user = stub.users("researcher")[1]
     assert user.startswith("Задача: q") and "alpha.md" in user
-    assert "researcher: search_docs('BRUSH_JAMMED')" in out["log"]
+    assert any(e.startswith("researcher: search_docs('BRUSH_JAMMED') -> ")
+               for e in out["log"])
 
 
 def test_writer_passes_review_comments_and_resets_review(stub):
@@ -422,7 +423,8 @@ async def test_researcher_calls_real_mcp_server(ws, stub, monkeypatch):
         monkeypatch.setattr(ma, "search", REAL_SEARCH)   # настоящий tools/call
         monkeypatch.setattr(ma, "_mcp", mcp)
         final = await ma.run_graph("Что такое BRUSH_JAMMED?")
-    assert "researcher: search_docs('BRUSH_JAMMED')" in final["log"]
+    assert any(e.startswith("researcher: search_docs('BRUSH_JAMMED') -> ")
+               for e in final["log"])
     fragments = stub.users("researcher")[1]        # второй вызов: выписать факты
     assert context.ENVELOPE_OPEN in fragments and "alpha.md" in fragments
     assert "заклинивание щётки" in fragments
@@ -561,7 +563,8 @@ async def test_researcher_parallel_searches_subqueries(stub, fake_search, monkey
     final = await ma.run_graph("вопрос")
     assert fake_search == ["RESET ошибка", "заряд батареи RETURNING"]   # без повтора
     assert stub.count("researcher") == 2
-    assert "researcher: search_docs('заряд батареи RETURNING')" in final["log"]
+    assert any(e.startswith("researcher: search_docs('заряд батареи RETURNING') -> ")
+               for e in final["log"])
 
 
 async def test_collect_skips_empty_results(stub, fake_search, monkeypatch):
@@ -906,3 +909,111 @@ def test_cli_no_round_limit_stops_at_the_step_limit(cli, stub, capsys, extra, er
     assert (stub.count("writer"), stub.count("critic")) == (3, 2)
     assert error in str(e.value) and "лимитом шагов (12)" in str(e.value)
     assert "Traceback" not in capsys.readouterr().err
+
+
+# ---------- подробное логирование: трасса в консоли и tool_calls в JSON ----------
+
+
+async def test_real_mcp_search_is_recorded_as_tool_call(ws, stub, monkeypatch, capsys):
+    """Каждый вызов инструмента попадает в usage.tool_calls (какой, с какими
+    аргументами, сколько символов вернул, предпросмотр) и печатается в
+    консоль во время прогона, а не только в итоговой трассе."""
+    monkeypatch.setattr(ma, "VERBOSE", True)
+    async with Client(docs_server.mcp) as mcp:
+        monkeypatch.setattr(ma, "search", REAL_SEARCH)   # настоящий tools/call
+        monkeypatch.setattr(ma, "_mcp", mcp)
+        await ma.run_graph("Что такое BRUSH_JAMMED?")
+    tools_used = ma.USAGE.snapshot()["tool_calls"]
+    assert len(tools_used) == 1
+    call = tools_used[0]
+    assert call["tool"] == "search_docs"
+    assert call["args"] == {"query": "BRUSH_JAMMED", "limit": 3}
+    assert call["outcome"] == "ok" and call["result_chars"] > 0
+    assert "заклинивание щётки" in call["preview"]
+    out = capsys.readouterr().out
+    assert "🔧 search_docs('BRUSH_JAMMED') -> " in out and "симв." in out
+
+
+async def test_search_error_is_recorded(stub, monkeypatch, capsys):
+    """Недоступный инструмент: результат-ошибка тоже записан (outcome=error)
+    и напечатан — по логу видно, что поиск не выполнился, а не молчал."""
+    class Broken:
+        async def call_tool(self, name, args):
+            raise RuntimeError("сервер упал")
+
+    monkeypatch.setattr(ma, "_mcp", Broken())
+    monkeypatch.setattr(ma, "VERBOSE", True)
+    text = await REAL_SEARCH("RESET")
+    assert text.startswith("ОШИБКА: MCP-сервер недоступен")
+    call = ma.USAGE.snapshot()["tool_calls"][0]
+    assert call["outcome"] == "error" and call["result_chars"] == len(text)
+    assert "🔧 search_docs('RESET') -> ОШИБКА" in capsys.readouterr().out
+
+
+async def test_collect_log_records_result_size(stub, fake_search):
+    """Трасса в log показывает размер выдачи поиска: сколько символов вернул
+    каждый вызов search_docs."""
+    final = await ma.run_graph("Что такое BRUSH_JAMMED?")
+    entry = next(e for e in final["log"] if e.startswith("researcher: search_docs"))
+    assert entry.startswith("researcher: search_docs('BRUSH_JAMMED') -> ")
+    assert entry.endswith("симв.") and int(entry.split("-> ")[1].split()[0]) > 0
+
+
+def test_verbose_trace_prints_rule_supervisor(monkeypatch, capsys):
+    monkeypatch.setattr(ma, "VERBOSE", True)
+    command = ma.supervisor({"task": "q", "log": [], "rounds": 0})
+    assert command.goto == "researcher"
+    assert "[supervisor] → researcher" in capsys.readouterr().out
+
+
+def test_verbose_trace_prints_llm_supervisor_decision(stub, monkeypatch, capsys):
+    stub.decision = '{"next": "researcher", "why": "задача новая"}'
+    monkeypatch.setattr(ma, "VERBOSE", True)
+    command = ma.llm_supervisor({"task": "q", "log": [], "rounds": 0})
+    assert command.goto == "researcher"
+    assert "[supervisor] → researcher: задача новая" in capsys.readouterr().out
+
+
+def test_ask_prints_answer_preview(monkeypatch, capsys):
+    """VERBOSE-строка вызова модели дополняется кратким ответом модели в одну
+    строку — видно, что именно ответила роль, не дожидаясь итогового отчёта."""
+    def fake_chat(**kwargs):
+        return SimpleNamespace(
+            choices=[SimpleNamespace(message=SimpleNamespace(
+                content="первая строка\nвторая"))],
+            usage=SimpleNamespace(prompt_tokens=10, completion_tokens=2),
+            model="stub")
+
+    monkeypatch.setattr(agent, "client", object())
+    monkeypatch.setattr(agent, "chat", fake_chat)
+    monkeypatch.setattr(ma, "VERBOSE", True)
+    ma.USAGE.reset()
+    ma.ask(ma.WRITER_PROMPT, "задача")
+    out = capsys.readouterr().out
+    assert "[writer] in=10 out=2 model=stub" in out
+    assert "    ↳ первая строка вторая" in out
+
+
+def test_agent_mcp_save_run_log(tmp_path):
+    """--save агента лаб. 5: JSON со всеми сообщениями цикла — запрос модели,
+    её tool_calls с аргументами, ответы инструментов, финальный ответ."""
+    import agent_mcp
+    messages = [
+        {"role": "system", "content": "система"},
+        {"role": "user", "content": "Как сбросить робота?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function",
+             "function": {"name": "search_docs",
+                          "arguments": "{\"query\": \"RESET\"}"}}]},
+        {"role": "tool", "tool_call_id": "c1",
+         "content": "1. commands.md: RESET из ERROR"},
+        {"role": "assistant", "content": "Отправьте RESET [commands.md]."},
+    ]
+    path = tmp_path / "logs" / "run_mcp.json"
+    agent_mcp.save_run_log(str(path), "mcp1", "trim", 6000, messages)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert (data["session"], data["strategy"], data["budget"]) == ("mcp1", "trim", 6000)
+    assert data["messages"][1]["content"] == "Как сбросить робота?"
+    assert data["messages"][2]["tool_calls"][0]["function"]["name"] == "search_docs"
+    assert data["messages"][3]["content"].startswith("1. commands.md")
+    assert data["messages"][4]["content"] == "Отправьте RESET [commands.md]."

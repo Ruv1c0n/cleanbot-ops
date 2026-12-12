@@ -166,15 +166,17 @@ def wrap_field(label: str, text: str) -> str:
 
 
 class Usage:
-    """Вызовы модели и токены одного прогона. Заполняется только в ask()."""
+    """Вызовы модели (ask) и вызовы инструментов (search) одного прогона."""
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
+        self.tools: list[dict] = []
         self._lock = threading.Lock()      # ask работает и из потока (to_thread)
 
     def reset(self) -> None:
         with self._lock:
             self.calls = []
+            self.tools = []
 
     def add(self, role: str, model: str, prompt: int, completion: int,
             system: str = "", user: str = "") -> None:
@@ -183,11 +185,21 @@ class Usage:
                                "prompt": prompt, "completion": completion,
                                "system": system, "user": user})
 
+    def add_tool(self, tool: str, args: dict, outcome: str, result: str = "") -> None:
+        """Вызов инструмента: какой, с какими аргументами, чем кончился
+        (ok/error), сколько символов вернул и краткий предпросмотр выдачи."""
+        with self._lock:
+            self.tools.append({"tool": tool, "args": args, "outcome": outcome,
+                               "result_chars": len(result),
+                               "preview": " ".join(result.split())[:200]})
+
     def snapshot(self) -> dict:
         """Итоги: число вызовов, сумма prompt/completion-токенов, разбивка по
-        ролям и сами запросы (system/user каждого вызова — для логов)."""
+        ролям, сами запросы (system/user каждого вызова) и вызовы инструментов
+        — всё для логов."""
         with self._lock:
             calls = list(self.calls)
+            tools = list(self.tools)
         by_role: dict[str, dict] = {}
         for c in calls:
             r = by_role.setdefault(c["role"], {"calls": 0, "prompt": 0, "completion": 0})
@@ -199,6 +211,11 @@ class Usage:
                 "completion_tokens": sum(c["completion"] for c in calls),
                 "by_role": by_role,
                 "models": sorted({c["model"] for c in calls}),
+                "tool_calls": [{"tool": t["tool"], "args": t["args"],
+                                "outcome": t["outcome"],
+                                "result_chars": t["result_chars"],
+                                "preview": t["preview"]}
+                               for t in tools],
                 "requests": [{"role": c["role"], "model": c["model"],
                               "prompt": c["prompt"], "completion": c["completion"],
                               "system": c["system"], "user": c["user"]}
@@ -234,6 +251,9 @@ def ask(system: str, user: str) -> str:
     if VERBOSE:
         print(f"[{role}] in={prompt_tok} out={completion_tok} "
               f"model={getattr(response, 'model', '?')}")
+        head = " ".join((choice.message.content or "").split())
+        if head:
+            print(f"    ↳ {_console_safe(head)[:120]}")
     return choice.message.content or ""
 
 
@@ -252,18 +272,32 @@ _index: str | None = None        # ресурс docs://index, читается �
 async def search(query: str, limit: int = 3) -> str:
     """tools/call search_docs на MCP-сервере лаб. 5 -> текст фрагментов.
     Ошибка инструмента приходит строкой «ОШИБКА: …»; недоступный сервер
-    превращается в такую же строку здесь."""
+    превращается в такую же строку здесь. Каждый вызов инструмента
+    записывается в USAGE.tool_calls и печатается в консоль (VERBOSE): видно,
+    что researcher спросил у документации и сколько получил."""
+    args = {"query": query, "limit": limit}
+
     async def call(mcp: Client) -> str:
-        res = await mcp.call_tool("search_docs", {"query": query, "limit": limit})
+        res = await mcp.call_tool("search_docs", args)
         return "\n".join(c.text for c in res.content if getattr(c, "type", "") == "text")
 
     try:
         if _mcp is None:                  # клиент не открыт: сервер на один вызов
             async with Client(SERVER) as mcp:
-                return await call(mcp)
-        return await call(_mcp)
+                text = await call(mcp)
+        else:
+            text = await call(_mcp)
     except Exception as e:                # сервер не запустился / транспорт оборвался
-        return f"ОШИБКА: MCP-сервер недоступен: {e}"
+        text = f"ОШИБКА: MCP-сервер недоступен: {e}"
+        USAGE.add_tool("search_docs", args, "error", text)
+        if VERBOSE:
+            print(f"🔧 search_docs({query!r}) -> {text}")
+        return text
+    USAGE.add_tool("search_docs", args, "ok", text)
+    if VERBOSE:
+        head = _console_safe(" ".join(text.split()))[:100]
+        print(f"🔧 search_docs({query!r}) -> {len(text)} симв.: {head}")
+    return text
 
 
 _FRAME = re.compile(r"<<<[^>]{0,40}>>>")    # маркер рамки-конверта
@@ -345,7 +379,8 @@ async def collect(state: State, queries: list[str]) -> dict:
     task = state["task"]
     results = await asyncio.gather(*(search(query) for query in queries))
     pieces = [r for r in results if not r.startswith(("ОШИБКА", "По запросу"))]
-    log = state["log"] + [f"researcher: search_docs({query!r})" for query in queries]
+    log = state["log"] + [f"researcher: search_docs({query!r}) -> {len(r)} симв."
+                          for query, r in zip(queries, results)]
     known = state.get("notes") or ""
     known = "" if is_not_found(known) else known     # «не найдено» — не факт
     names = ", ".join(repr(query) for query in queries)
@@ -502,6 +537,8 @@ def rule_next(state: State, max_rounds: int | None = MAX_ROUNDS) -> str:
 def supervisor(state: State) -> Command[Next]:
     """Супервизор-правило: порядок задаёт код, а не модель."""
     nxt = rule_next(state, MAX_ROUNDS)
+    if VERBOSE:
+        print(f"[supervisor] → {nxt}")
     # аннотация Command[Next] сообщает LangGraph возможные переходы: без неё
     # граф работает, но схема не покажет рёбра от супервизора
     return Command(goto=nxt, update={"log": state["log"] + [f"supervisor -> {nxt}"],
@@ -585,6 +622,9 @@ def llm_supervisor(state: State) -> Command[Next]:
     entry = f"supervisor(LLM) -> {nxt}: {why or '—'}"
     if note:
         entry += f" [по правилу: {note}]"
+    if VERBOSE:
+        print(f"[supervisor] → {nxt}: {why or '—'}"
+              + (f" [по правилу: {note}]" if note else ""))
     return Command(goto=nxt, update={"log": state["log"] + [entry],
                                      "last": nxt, "llm_steps": steps})
 
@@ -661,9 +701,12 @@ async def run_loop(task: str, *, mode: str = MODE, max_steps: int = RECURSION_LI
 
 
 def usage_line(usage: dict) -> str:
-    """Число вызовов и токены одной строкой — для консоли и таблиц сравнения."""
+    """Число вызовов модели и инструментов, токены — одной строкой для
+    консоли и таблиц сравнения."""
     roles = ", ".join(f"{role}×{r['calls']}" for role, r in usage["by_role"].items())
-    return (f"вызовы модели: {usage['calls']}; токены: prompt {usage['prompt_tokens']}, "
+    tool_part = f"; инструментов: {len(usage.get('tool_calls') or [])}"
+    return (f"вызовы модели: {usage['calls']}{tool_part}; "
+            f"токены: prompt {usage['prompt_tokens']}, "
             f"completion {usage['completion_tokens']}; роли: {roles}")
 
 

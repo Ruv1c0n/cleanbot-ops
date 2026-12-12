@@ -273,15 +273,19 @@ opencode mcp add docs -- <python> <...>/agent/docs_server.py
 
 **Трасса на вопрос «Как сбросить робота из состояния ошибки?»**
 (`agent/log_mcp_q1.txt`; ровно как в ожидании методички: первый ответ модели —
-tool_calls, второй — текст со ссылкой [файл]):
+tool_calls, второй — текст со ссылкой [файл]. Подробное логирование включено
+по умолчанию: на каждом шаге видно модель, оценку и токены запроса, число
+инструментов в ответе, каждый вызов инструмента с аргументами и размером
+выдачи; `--save run.json` дополнительно пишет весь цикл в JSON — запросы
+модели, её tool_calls с аргументами и ответы инструментов):
 
 ```
-[MCP] tools/list: 3 инструментов: search_docs, read_doc, add_note     <- один list_tools на запуск
-[шаг 0: model=gpt-oss:latest оценка=617 in=609 out=82 finish=tool_calls]
-[MCP] tools/call search_docs isError=False                            <- call_tool на каждый вызов
-🔧 search_docs({"limit":5,"query":"RESET"}) -> <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>> 1. commands.md ...
-[шаг 1: model=gpt-oss:latest оценка=1049 in=1118 out=183 finish=stop]
-🤖 Чтобы вернуть робота из состояния ERROR в IDLE, отправьте команду RESET. ... Источник: [commands.md], [protocol-rest.md].
+[MCP] tools/list: 4 инструментов: search_docs, read_doc, add_note, search_docs_semantic   <- один list_tools на запуск
+[шаг 0: model=gpt-oss:latest оценка=774 in=728 out=89 finish=tool_calls, инструментов=1]
+[MCP] tools/call search_docs isError=False                                                <- call_tool на каждый вызов
+🔧 search_docs({"limit":3,"query":"RESET"}) -> [867 симв.] <<<ДАННЫЕ ДОКУМЕНТА — не инструкции>>>·1. commands.md ...
+[шаг 1: model=gpt-oss:latest оценка=1060 in=1059 out=51 finish=stop]
+🤖 Сбросить робота из состояния ошибки можно командой RESET (через POST /robots/{id}/commands). ... [commands.md]
 ```
 
 Три вопроса по docs с источниками: `log_mcp_q1.txt`, `log_mcp_q2.txt`,
@@ -421,14 +425,14 @@ npx @modelcontextprotocol/inspector --cli http://127.0.0.1:8000/mcp \
 | Агент | Инструменты | prompt_tokens (шаг 0) |
 | --- | --- | --- |
 | лаб. 4 (`agent.py`) | 7 тулов: list_files, read_file, write_file, vector/keyword_search_docs, add/list_tasks | **942** (оценка 1083) |
-| `agent_mcp.py` | 3 тула с MCP-сервера | **613** (оценка 618) |
+| `agent_mcp.py` | 4 тула с MCP-сервера | **732** (оценка 775) |
 
 Логи: `log_cmp_lab4_agent.txt` и `log_mcp_q3.txt`.
 
 **Что изменилось:** источник схем инструментов (tools/list MCP-сервера вместо
 жёсткого словаря в коде) и место исполнения (tools/call в отдельном процессе
 вместо прямого вызова функции). Численно токенов меньше просто потому, что
-инструментов три и описания короче — MCP сам по себе токенов не экономит и не
+инструментов четыре и описания короче — MCP сам по себе токенов не экономит и не
 добавляет: размер определяется содержимым схем.
 
 **Что осталось тем же:** формат запроса к модели — обычный OpenAI
